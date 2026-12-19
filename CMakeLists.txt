@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.24)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "Universal binary")
 
-project(AutoDepth VERSION 0.1.0)
+project(AutoDepth VERSION 0.1.1)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(AUTODEPTH_BUILD_TEST "Build the offline test app" OFF)
@@ -62,7 +62,7 @@ if(AUTODEPTH_BUILD_TEST)
     juce_add_console_app(AutoDepthTest PRODUCT_NAME "AutoDepthTest")
     target_sources(AutoDepthTest PRIVATE Test/Main.cpp ${AUTODEPTH_SOURCES})
     target_compile_definitions(AutoDepthTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_STANDALONE_APPLICATION=1
-        AUTODEPTH_TEST=1 JucePlugin_VersionString="0.1.0" JucePlugin_Name="AutoDepth" JUCE_MODAL_LOOPS_PERMITTED=1)
+        AUTODEPTH_TEST=1 JucePlugin_VersionString="0.1.1" JucePlugin_Name="AutoDepth" JUCE_MODAL_LOOPS_PERMITTED=1)
     target_compile_features(AutoDepthTest PRIVATE cxx_std_17)
     target_link_libraries(AutoDepthTest PRIVATE AutoDepthData juce::juce_audio_utils juce::juce_dsp juce::juce_cryptography juce::juce_recommended_config_flags)
 endif()

@@ -6,7 +6,7 @@ AU (ADep / Hz99) + VST3, universal (arm64 + x86_64), macOS 11+. Zero latency.
 
 ## Modes
 
-- **TRACK** (default). Drag the glowing sound in the room. Front/back sets DEPTH (0 = up front, 25 = as is, 100 = far back) and left/right sets PAN. CLOSER, FURTHER, CENTRE, KEEP LEVEL, RENAME and the colour swatches are all buttons.
+- **TRACK** (default). Drag the glowing sound in the room. Front/back sets DEPTH (0 = up front, 25 = as is, 100 = far back) and left/right sets PAN. CLOSER, FURTHER, CENTRE, WIDE, KEEP LEVEL, RENAME and the colour swatches are all buttons. **WIDE** (0.1.1) keeps the sound wide as it moves back: the direct sound isn't narrowed and the reflections and room spread wide (their side kept above ~200 Hz), so it sits at the back but fills the room. The master shows a WIDE sound with a wide flat halo.
 - **MASTER**. Put one copy on the master bus and press MASTER. It shows every AutoDepth in the session as a dot (name, colour, size = live level). Dragging a dot moves that track's own DEPTH and PAN, with host automation gestures. The master copy passes audio through untouched.
 
 ## What DEPTH does (Source/DepthEngine.h, `cuesFor`)

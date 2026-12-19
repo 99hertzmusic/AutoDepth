@@ -11,6 +11,7 @@ AutoDepthAudioProcessor::AutoDepthAudioProcessor()
     pDepth = apvts.getRawParameterValue ("depth");
     pPan   = apvts.getRawParameterValue ("pan");
     pKeep  = apvts.getRawParameterValue ("keep");
+    pWide  = apvts.getRawParameterValue ("wide");
     static std::atomic<int> made { 0 };
     colour = (made++ * 3) % numColours;   // new instances get different colours
     entry = adp::Registry::get().signIn (this, colour);
@@ -40,6 +41,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoDepthAudioProcessor::cre
             return p == 0 ? String ("C") : (p < 0 ? "L" + String (-p) : "R" + String (p));
         })));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "keep", 1 }, "Keep Level", false));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { "wide", 1 }, "Wide", false));
     return l;
 }
 
@@ -53,7 +55,7 @@ bool AutoDepthAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts
 
 void AutoDepthAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
-    engine.setTarget (pDepth->load(), pPan->load() / 100.0f, pKeep->load() > 0.5f);
+    engine.setTarget (pDepth->load(), pPan->load() / 100.0f, pKeep->load() > 0.5f, pWide->load() > 0.5f);
     engine.prepare (sampleRate, samplesPerBlock);
 }
 
@@ -69,10 +71,11 @@ void AutoDepthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
     const float depth = pDepth->load(), pan = pPan->load() / 100.0f;
     entry->depth.store (depth);
     entry->pan.store (pan);
+    entry->wide.store (pWide->load() > 0.5f);
 
     if (! masterAudio.load())
     {
-        engine.setTarget (depth, pan, pKeep->load() > 0.5f);
+        engine.setTarget (depth, pan, pKeep->load() > 0.5f, pWide->load() > 0.5f);
         engine.process (buffer.getWritePointer (0), outCh > 1 ? buffer.getWritePointer (1) : nullptr, n);
     }
 
@@ -94,6 +97,7 @@ void AutoDepthAudioProcessor::timerCallback()
     // keep the room in step when the host isn't calling processBlock (stopped)
     entry->depth.store (pDepth->load());
     entry->pan.store (pPan->load() / 100.0f);
+    entry->wide.store (pWide->load() > 0.5f);
     entry->level.store (entry->level.load() * 0.9f);
 }
 
@@ -115,6 +119,15 @@ void AutoDepthAudioProcessor::setKeepLevel (bool on)
     k->beginChangeGesture();
     k->setValueNotifyingHost (on ? 1.0f : 0.0f);
     k->endChangeGesture();
+}
+
+void AutoDepthAudioProcessor::setWide (bool on)
+{
+    auto* w = apvts.getParameter ("wide");
+    w->beginChangeGesture();
+    w->setValueNotifyingHost (on ? 1.0f : 0.0f);
+    w->endChangeGesture();
+    entry->wide.store (on);
 }
 
 void AutoDepthAudioProcessor::setMaster (bool m)

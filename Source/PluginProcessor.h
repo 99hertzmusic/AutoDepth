@@ -45,6 +45,8 @@ public:
     bool  getKeepLevel() const { return pKeep->load() > 0.5f; }
     void  setDepthPan (float depth, float pan, int gestureStage);   // 0 start, 1 move, 2 end (or -1: one complete change)
     void  setKeepLevel (bool on);
+    bool  getWide() const { return pWide->load() > 0.5f; }
+    void  setWide (bool on);
     bool  isMaster() const { return master; }
     void  setMaster (bool m);
     juce::String getTrackName() const { return name; }
@@ -64,6 +66,7 @@ private:
     std::atomic<float>* pDepth = nullptr;
     std::atomic<float>* pPan = nullptr;
     std::atomic<float>* pKeep = nullptr;
+    std::atomic<float>* pWide = nullptr;
     adp::Engine engine;
     std::shared_ptr<adp::Entry> entry;
     std::atomic<bool> masterAudio { false };

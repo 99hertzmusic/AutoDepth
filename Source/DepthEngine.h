@@ -4,6 +4,8 @@
 //   Back:  less air/top (distance absorption), presence dip at ~3 kHz, softer attack, early reflections that
 //          arrive sooner after the direct sound, a short room tail that grows, narrower image, quieter
 //          (or level-matched with KEEP LEVEL).
+//   WIDE (0..1): moving back keeps the full width, and the reflections + room spread wide instead of
+//          narrowing (the 'wide but at the back' sound). WIDE 0 = the original behaviour, bit for bit.
 //   Front: a small presence + top lift, a touch of saturation on the attack, slightly louder, fully dry.
 // Nothing below ~120 Hz is widened, reverberated, saturated or shaped: the low end only follows the level.
 // Zero latency. No allocation in process() (everything is sized in prepare()).
@@ -30,11 +32,13 @@ struct Cues
     float width = 1;                // 1 = as is, 0.35 = narrow
     float levelDb = 0;
     float roomLowpassHz = 7000;
+    float wide = 0;                 // 0..1
 };
 
-inline Cues cuesFor (float depth, bool keepLevel)
+inline Cues cuesFor (float depth, bool keepLevel, float wide = 0.0f)
 {
     Cues c;
+    c.wide = juce::jlimit (0.0f, 1.0f, wide);
     depth = juce::jlimit (0.0f, 100.0f, depth);
     c.back  = juce::jlimit (0.0f, 1.0f, (depth - asIsDepth) / (100.0f - asIsDepth));
     c.front = juce::jlimit (0.0f, 1.0f, (asIsDepth - depth) / asIsDepth);
@@ -47,8 +51,9 @@ inline Cues cuesFor (float depth, bool keepLevel)
     c.erGain     = 0.55f * std::sqrt (b);
     c.erPreMs    = 22.0f - 19.0f * b;                 // far away: walls and source almost the same distance
     c.roomWet    = 0.9f * std::pow (b, 1.25f);
-    c.width      = 1.0f - 0.65f * b;
+    c.width      = c.wide > 0.0f ? 1.0f - 0.65f * b * (1.0f - c.wide) : 1.0f - 0.65f * b;   // (separate so WIDE off stays bit-exact)
     c.levelDb    = keepLevel ? (6.3f * std::sqrt (b) - 1.5f * f) : (-5.0f * b + 1.0f * f);   // KEEP LEVEL makes up the lost top/width
+    if (keepLevel && c.wide > 0.0f) c.levelDb -= 1.2f * b * c.wide;                        // ...less to make up when the width stays
     c.roomLowpassHz = 7500.0f - 4000.0f * b;
     return c;
 }
@@ -113,6 +118,8 @@ public:
         for (auto& h : hpLow)  h.highPass (sr, 120.0);   // 36 dB/oct split: lows stay untouched
         for (auto& h : hpSide) h.highPass (sr, 120.0);
         for (auto& h : hpMid) h.highPass (sr, 160.0);   // 36 dB/oct: no low end in the room
+        for (auto& h : hpErSide) h.highPass (sr, 200.0);
+        for (auto& h : hpRoomSide) h.highPass (sr, 200.0);
         reverb.setSampleRate (sr);
         juce::Reverb::Parameters p;
         p.roomSize = 0.5f; p.damping = 0.55f; p.wetLevel = 1.0f; p.dryLevel = 0.0f; p.width = 0.9f; p.freezeMode = 0.0f;
@@ -127,19 +134,23 @@ public:
     {
         for (auto* q : { &shelf, &air, &pres, &roomLp }) q->reset();
         for (auto* a : { &hpMid, &hpLow, &hpSide }) for (auto& h : *a) h.reset();
+        for (auto& h : hpErSide) h.reset();
+        for (auto& h : hpRoomSide) h.reset();
         std::fill (delay.begin(), delay.end(), 0.0f);
         writePos = 0;
         reverb.reset();
         fastEnv = slowEnv = 0;
         curDepth = targetDepth; curPan = targetPan;
-        cur = cuesFor (curDepth, keepLevel);
+        curWide = targetWide;
+        cur = cuesFor (curDepth, keepLevel, curWide);
         prevGains = gainsFor (cur, curPan);
         updateFilters (cur);
         reverbActive = cur.roomWet > 0.0f;
     }
 
-    void setTarget (float depth, float pan, bool keep)
+    void setTarget (float depth, float pan, bool keep, bool wide = false)
     {
+        targetWide = wide ? 1.0f : 0.0f;
         targetDepth = juce::jlimit (0.0f, 100.0f, depth);
         targetPan = juce::jlimit (-1.0f, 1.0f, pan);
         keepLevel = keep;
@@ -158,12 +169,14 @@ public:
     }
 
 private:
-    struct Gains { float sat = 0, attack = 1, width = 1, er = 0, wet = 0, level = 1, panL = 1, panR = 1; };
+    struct Gains { float sat = 0, attack = 1, width = 1, er = 0, wet = 0, level = 1, panL = 1, panR = 1, cross = 0.35f, wide = 0; };
 
     static Gains gainsFor (const Cues& c, float pan)
     {
         Gains g;
         g.sat = c.saturation; g.attack = c.attack; g.width = c.width; g.er = c.erGain; g.wet = c.roomWet;
+        g.cross = 0.35f - 0.6f * c.wide;
+        g.wide = c.wide;   // reflections: shared between sides (narrow) or opposite (wide)
         g.level = juce::Decibels::decibelsToGain (c.levelDb);
         const float a = (pan + 1.0f) * juce::MathConstants<float>::pi * 0.25f;   // equal power, centre = unity
         g.panL = std::cos (a) * juce::MathConstants<float>::sqrt2;
@@ -205,7 +218,12 @@ private:
             curPan   += smoothCoef * (targetPan - curPan);
             if (std::abs (targetDepth - curDepth) < 0.01f) curDepth = targetDepth;
             if (std::abs (targetPan - curPan) < 0.0005f) curPan = targetPan;
-            const Cues c = cuesFor (curDepth, keepLevel);
+            if (curWide != targetWide)
+            {
+                curWide += smoothCoef * (targetWide - curWide);
+                if (std::abs (targetWide - curWide) < 0.001f) curWide = targetWide;
+            }
+            const Cues c = cuesFor (curDepth, keepLevel, curWide);
             const bool filtersMoved = c.shelfDb != cur.shelfDb || c.airDb != cur.airDb || c.presenceDb != cur.presenceDb;
             cur = c;
             if (filtersMoved) updateFilters (c);
@@ -220,7 +238,7 @@ private:
                 const float t = (float) (k + 1) / (float) m;
                 auto lerp = [t] (float a, float b) { return a + t * (b - a); };
                 const float sat = lerp (g0.sat, g1.sat), att = lerp (g0.attack, g1.attack), wid = lerp (g0.width, g1.width);
-                const float erg = lerp (g0.er, g1.er), pre = lerp (pre0, pre1);
+                const float erg = lerp (g0.er, g1.er), pre = lerp (pre0, pre1), xc = lerp (g0.cross, g1.cross), wd = lerp (g0.wide, g1.wide);
 
                 float xl = L[i], xr = stereo ? R[i] : xl;
                 // attack shaping + saturation act on everything above ~120 Hz only
@@ -259,8 +277,16 @@ private:
                     for (size_t tp = 0; tp < tapK.size(); ++tp)
                     {
                         const float v = tapG[tp] * readDelay (juce::jmin ((float) delayLen - 2.0f, pre * tapK[tp]));
-                        if ((tp & 1) == 0) { el += v; er += 0.35f * v; } else { er += v; el += 0.35f * v; }
+                        if ((tp & 1) == 0) { el += v; er += xc * v; } else { er += v; el += xc * v; }
                     }
+                if (wd > 0.0f)   // WIDE: the reflections' extra spread stays out of the low end
+                {
+                    const float em = 0.5f * (el + er), es = 0.5f * (el - er);
+                    const float esh = hpErSide[1].process (hpErSide[0].process (es, 0), 0);
+                    const float esw = es + wd * (esh - es);
+                    el = em + esw; er = em - esw;
+                }
+                else { hpErSide[0].reset(); hpErSide[1].reset(); }
                 if (++writePos >= delayLen) writePos = 0;
                 erL[(size_t) i] = el * erg;
                 erR[(size_t) i] = er * erg;
@@ -286,15 +312,25 @@ private:
         if (reverbActive)   // the reflections feed the room tail
         {
             juce::Reverb::Parameters p = reverb.getParameters();
-            const float size = 0.42f + 0.3f * cur.back, rw = 0.9f - 0.55f * cur.back;   // far sounds: bigger room, narrower tail
+            const float size = 0.42f + 0.3f * cur.back, rw0 = 0.9f - 0.55f * cur.back, rw = rw0 + cur.wide * (1.0f - rw0);   // far sounds: bigger room, narrower tail (WIDE: full width)
             if (std::abs (p.roomSize - size) > 0.002f || std::abs (p.width - rw) > 0.002f) { p.roomSize = size; p.width = rw; reverb.setParameters (p); }
             reverb.processStereo (erL.data(), erR.data(), n);   // erL/erR now hold the room
+            const float rwd = cur.wide;
             for (int i = 0; i < n; ++i)
             {
                 const float w = gWet[(size_t) i];
-                dryL[(size_t) i] += w * roomLp.process (erL[(size_t) i], 0);
-                dryR[(size_t) i] += w * roomLp.process (erR[(size_t) i], 1);
+                float rl = roomLp.process (erL[(size_t) i], 0), rr = roomLp.process (erR[(size_t) i], 1);
+                if (rwd > 0.0f)   // WIDE: the wider room keeps its side out of the low end
+                {
+                    const float rm = 0.5f * (rl + rr), rs = 0.5f * (rl - rr);
+                    const float rsh = hpRoomSide[1].process (hpRoomSide[0].process (rs, 0), 0);
+                    const float rsw = rs + rwd * (rsh - rs);
+                    rl = rm + rsw; rr = rm - rsw;
+                }
+                dryL[(size_t) i] += w * rl;
+                dryR[(size_t) i] += w * rr;
             }
+            if (rwd <= 0.0f) { hpRoomSide[0].reset(); hpRoomSide[1].reset(); }
         }
         for (int i = 0; i < n; ++i)
         {
@@ -314,11 +350,13 @@ private:
     static constexpr int subBlock = 32;
     float targetDepth = asIsDepth, curDepth = asIsDepth, targetPan = 0, curPan = 0;
     bool keepLevel = false;
+    float targetWide = 0, curWide = 0;
     Cues cur;
     Gains prevGains;
     float prevPre = -1.0f;
     Biquad shelf, air, pres, roomLp;
     std::array<Biquad, 3> hpMid, hpLow, hpSide;
+    std::array<Biquad, 2> hpErSide, hpRoomSide;
     static float hp3 (std::array<Biquad, 3>& h, float x, int ch) noexcept { return h[2].process (h[1].process (h[0].process (x, ch), ch), ch); }
     std::vector<float> dryL, dryR, erL, erR, gWet, gLvl, gPanL, gPanR, delay;
     int delayLen = 1, writePos = 0;

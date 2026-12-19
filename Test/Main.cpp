@@ -1,10 +1,11 @@
 // AutoDepth offline tests (not shipped).
-//   AutoDepthTest <outdir> [only]   every test (or one group: identity cues impulse low clicks mono cpu alloc link state ui demo)
+//   AutoDepthTest <outdir> [only]   every test (or one group: identity cues impulse low clicks mono wide cpu alloc link state ui demo)
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_dsp/juce_dsp.h>
 #include "../Source/PluginProcessor.h"
 #include "../Source/PluginEditor.h"
+#include "DepthEngine_v010.h"
 #include <atomic>
 #include <cstdio>
 #include <new>
@@ -394,6 +395,169 @@ static void linkTests()
     check (diff == 0.0f, "MASTER passes audio through untouched");
 }
 
+// ── 9b. WIDE: at the back but still wide ─────────────────────────────────────
+static void setWideParam (APP& p, bool on) { p.apvts.getParameter ("wide")->setValueNotifyingHost (on ? 1.0f : 0.0f); }
+
+template <typename E>
+static Buf engineRender (const Buf& in, const std::vector<float>& depthPerBlock, bool keep)
+{
+    E e; e.setTarget (depthPerBlock[0], 0.15f, keep); e.prepare (SR, BS);
+    Buf out = in;
+    int blk = 0;
+    for (int s = 0; s < out.getNumSamples(); s += BS, ++blk)
+    {
+        const int n = juce::jmin (BS, out.getNumSamples() - s);
+        e.setTarget (depthPerBlock[(size_t) juce::jmin (blk, (int) depthPerBlock.size() - 1)], 0.15f, keep);
+        e.process (out.getWritePointer (0, s), out.getWritePointer (1, s), n);
+    }
+    return out;
+}
+
+static double sideToMid (const Buf& b, double lo, double hi)
+{
+    auto m = mono (b), sd = mono (b, true);
+    return db (bandEnergy (sd.data(), (int) sd.size(), lo, hi) / bandEnergy (m.data(), (int) m.size(), lo, hi));
+}
+
+static void wideTests()
+{
+    std::printf ("\n== WIDE ==\n");
+    // 1. WIDE off is the 0.1.0 sound, bit for bit (still depths and a moving sweep, KEEP LEVEL off and on)
+    {
+        auto in = noise (3.0, true, 21);
+        float worst = 0;
+        for (bool keep : { false, true })
+        {
+            for (float d : { 0.0f, 10.0f, 25.0f, 40.0f, 60.0f, 80.0f, 100.0f })
+            {
+                const std::vector<float> dp { d };
+                auto a = engineRender<adp::Engine> (in, dp, keep), b = engineRender<adp010::Engine> (in, dp, keep);
+                for (int c = 0; c < 2; ++c) for (int i = 0; i < a.getNumSamples(); ++i) worst = juce::jmax (worst, std::abs (a.getSample (c, i) - b.getSample (c, i)));
+            }
+            std::vector<float> sweep;
+            for (int i = 0; i < 300; ++i) sweep.push_back ((float) (50.0 + 50.0 * std::sin (i * 0.07)));
+            auto a = engineRender<adp::Engine> (in, sweep, keep), b = engineRender<adp010::Engine> (in, sweep, keep);
+            for (int c = 0; c < 2; ++c) for (int i = 0; i < a.getNumSamples(); ++i) worst = juce::jmax (worst, std::abs (a.getSample (c, i) - b.getSample (c, i)));
+        }
+        check (worst == 0.0f, "WIDE off = AutoDepth 0.1.0 bit for bit at 7 depths + a moving sweep, KEEP LEVEL off/on (max diff " + juce::String (worst, 10) + ")");
+    }
+    // 2. width at the back: a partly wide source (side 6 dB under mid)
+    Buf src (2, (int) (4.0 * SR));
+    {
+        auto common = noise (4.0, false, 31), apart = noise (4.0, true, 32);
+        for (int c = 0; c < 2; ++c)
+            for (int i = 0; i < src.getNumSamples(); ++i) src.setSample (c, i, common.getSample (c, i) + 0.6f * apart.getSample (c, i));
+    }
+    const double sIn = sideToMid (src, 150.0, 16000.0);
+    double sOff = 0, sOn = 0;
+    for (bool w : { false, true })
+    {
+        auto out = src; auto p = makeProc (100.0f); setWideParam (*p, w); p->prepareToPlay (SR, BS); run (*p, out);
+        (w ? sOn : sOff) = sideToMid (out, 150.0, 16000.0);
+    }
+    check (sOn >= sIn - 0.05, "depth 100, WIDE on: side vs mid " + f1 (sOn) + " dB keeps the input's " + f1 (sIn) + " dB (WIDE off narrows to " + f1 (sOff) + ")");
+    check (sOn > sOff + 2.0, "depth 100: WIDE on is " + f1 (sOn - sOff) + " dB wider than WIDE off (> 2)");
+
+    // 3. the room: mono burst in, how alike are L and R in the tail
+    auto tailCorr = [] (bool w)
+    {
+        Buf b (2, (int) (1.5 * SR)); b.clear();
+        std::mt19937 rng (5); std::normal_distribution<float> nd (0.0f, 0.3f);
+        for (int i = 0; i < (int) (0.02 * SR); ++i) { const float v = nd (rng); b.setSample (0, i, v); b.setSample (1, i, v); }
+        auto p = makeProc (100.0f); setWideParam (*p, w); p->prepareToPlay (SR, BS); run (*p, b);
+        double lr = 0, ll = 0, rr = 0;
+        for (int i = (int) (0.06 * SR); i < (int) (0.9 * SR); ++i)
+        {
+            const double l = b.getSample (0, i), r = b.getSample (1, i);
+            lr += l * r; ll += l * l; rr += r * r;
+        }
+        return lr / std::sqrt (ll * rr + 1e-30);
+    };
+    const double cOff = tailCorr (false), cOn = tailCorr (true);
+    check (cOn < cOff - 0.15, "room tail L/R correlation: WIDE on " + f2 (cOn) + " vs off " + f2 (cOff) + " (wider)");
+
+    // 4. low end: nothing stereo added below 90 Hz, mono source
+    {
+        auto in = noise (4.0, false, 41, 0.3f);
+        auto out = in; auto p = makeProc (100.0f); setWideParam (*p, true); p->prepareToPlay (SR, BS); run (*p, out);
+        auto sd = mono (out, true), m = mono (out);
+        const double sLow = db (bandEnergy (sd.data(), (int) sd.size(), 20.0, 90.0) / bandEnergy (m.data(), (int) m.size(), 20.0, 90.0));
+        check (sLow < -50.0, "WIDE on, depth 100: side below 90 Hz " + f1 (sLow) + " dB (< -50, low end stays mono)");
+    }
+    // 5. mono compatibility with WIDE on
+    auto monoLoss = [] (const Buf& b)
+    {
+        double st = 0, mo = 0;
+        for (int i = (int) (0.5 * SR); i < b.getNumSamples(); ++i)
+        {
+            const double l = b.getSample (0, i), r = b.getSample (1, i);
+            st += 0.5 * (l * l + r * r); mo += 0.25 * (l + r) * (l + r);
+        }
+        return db (mo / st);
+    };
+    for (float d : { 50.0f, 100.0f })
+    {
+        auto in = noise (4.0, false, 51);      // a mono source: any loss is what WIDE adds
+        auto out = in; auto p = makeProc (d); setWideParam (*p, true); p->prepareToPlay (SR, BS); run (*p, out);
+        const double l = monoLoss (out);
+        check (l > -3.0, "depth " + f1 (d) + ", WIDE on, mono source: mono fold-down loses " + f2 (-l) + " dB (< 3)");
+        auto in2 = src; auto p2 = makeProc (d); setWideParam (*p2, true); p2->prepareToPlay (SR, BS); run (*p2, in2);
+        const double l2 = monoLoss (in2), l0 = monoLoss (src);
+        check (l2 > l0 - 3.0, "depth " + f1 (d) + ", WIDE on, wide source: mono fold-down " + f2 (l2) + " dB vs input " + f2 (l0) + " (within 3)");
+    }
+    // 6. KEEP LEVEL still holds with WIDE
+    {
+        auto in = noise (3.0, true, 61);
+        double lv0 = 0, lo = 1e9, hi = -1e9;
+        for (float d : { 25.0f, 50.0f, 75.0f, 100.0f })
+        {
+            auto out = in; auto p = makeProc (d, 0, true); setWideParam (*p, true); p->prepareToPlay (SR, BS); run (*p, out);
+            const double l = 20.0 * std::log10 (rms (out.getReadPointer (0), out.getNumSamples(), (int) (0.5 * SR)) + rms (out.getReadPointer (1), out.getNumSamples(), (int) (0.5 * SR)));
+            if (d == 25.0f) lv0 = l;
+            lo = juce::jmin (lo, l - lv0); hi = juce::jmax (hi, l - lv0);
+        }
+        check (juce::jmax (std::abs (lo), std::abs (hi)) < 2.0, "KEEP LEVEL + WIDE: level stays within " + f2 (juce::jmax (std::abs (lo), std::abs (hi))) + " dB of AS IS (< 2)");
+    }
+    // 7. switching WIDE while a tone plays doesn't click
+    {
+        const int n = (int) (4.0 * SR);
+        Buf b (2, n);
+        for (int i = 0; i < n; ++i) { const float v = 0.3f * std::sin (juce::MathConstants<float>::twoPi * 330.0f * (float) i / (float) SR); b.setSample (0, i, v); b.setSample (1, i, v * 0.9f); }
+        auto p = makeProc (80.0f);
+        juce::MidiBuffer m;
+        int blk = 0;
+        for (int s = 0; s < n; s += BS, ++blk)
+        {
+            if (blk % 40 == 20) setWideParam (*p, (blk / 40) % 2 == 0);
+            Buf view (b.getArrayOfWritePointers(), 2, s, juce::jmin (BS, n - s));
+            p->processBlock (view, m);
+        }
+        auto mm = mono (b), sd = mono (b, true);
+        const double hf = bandEnergy (mm.data(), n, 7000.0, 20000.0) + bandEnergy (sd.data(), n, 7000.0, 20000.0);
+        const double total = bandEnergy (mm.data(), n, 20.0, 20000.0) + bandEnergy (sd.data(), n, 20.0, 20000.0);
+        check (db (hf / total) < -60.0, "330 Hz tone, WIDE switched on/off 4 times: energy above 7 kHz " + f1 (db (hf / total)) + " dB (< -60)");
+    }
+    // 8. saved with the song; a 0.1.0 song loads with WIDE off
+    {
+        auto a = makeProc (70.0f); a->setWide (true);
+        juce::MemoryBlock mb; a->getStateInformation (mb);
+        auto b = makeProc (25);
+        b->setStateInformation (mb.getData(), (int) mb.getSize());
+        check (b->getWide() && std::abs (b->getDepth() - 70.0f) < 0.01f, "WIDE comes back with the song");
+        auto xml = juce::AudioProcessor::getXmlFromBinary (mb.getData(), (int) mb.getSize());
+        for (auto* c = xml->getFirstChildElement(); c != nullptr;)
+        {
+            auto* next = c->getNextElement();
+            if (c->getStringAttribute ("id") == "wide") xml->removeChildElement (c, true);
+            c = next;
+        }
+        juce::MemoryBlock old; juce::AudioProcessor::copyXmlToBinary (*xml, old);
+        auto d = makeProc (25);
+        d->setStateInformation (old.getData(), (int) old.getSize());
+        check (! d->getWide() && std::abs (d->getDepth() - 70.0f) < 0.01f, "a song saved before WIDE existed loads with WIDE off");
+    }
+}
+
 // ── 10. state ────────────────────────────────────────────────────────────────
 static void stateTests()
 {
@@ -475,6 +639,15 @@ static void uiTests()
         for (int i = 0; i < 40; ++i) e->getRoom().tick();
         snapshot (*ed, "2 track view - vocal far back, KEEP LEVEL");
         ps[2]->setDepthPan (10.0f, 0.05f, -1); ps[2]->setKeepLevel (false);
+    }
+    // TRACK view: the pad at the back with WIDE
+    {
+        ps[4]->setWide (true);
+        std::unique_ptr<juce::AudioProcessorEditor> ed (ps[4]->createEditor());
+        auto* e = dynamic_cast<AutoDepthAudioProcessorEditor*> (ed.get());
+        for (int i = 0; i < 40; ++i) e->getRoom().tick();
+        check (noOverlaps (*ed), "TRACK view with WIDE: no controls overlap");
+        snapshot (*ed, "5 track view - pad at the back, WIDE");
     }
     // MASTER view
     {
@@ -614,6 +787,7 @@ int main (int argc, char** argv)
     if (want ("low"))      lowTests();
     if (want ("clicks"))   clickTests();
     if (want ("mono"))     monoTests();
+    if (want ("wide"))     wideTests();
     if (want ("alloc"))    allocTests();
     if (want ("link"))     linkTests();
     if (want ("state"))    stateTests();

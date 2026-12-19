@@ -19,7 +19,7 @@ struct Entry
 {
     int id = 0;
     std::atomic<float> depth { 25.0f }, pan { 0.0f }, level { 0.0f };
-    std::atomic<bool> master { false };
+    std::atomic<bool> master { false }, wide { false };
     juce::String name;       // registry lock
     int colour = 0;          // registry lock
 };
@@ -69,7 +69,7 @@ public:
         for (auto& it : items) if (it.entry->id == id && it.entry->colour != c) { it.entry->colour = c; ++version; }
     }
 
-    struct Info { int id; float depth, pan, level; juce::String name; int colour; bool master; };
+    struct Info { int id; float depth, pan, level; juce::String name; int colour; bool master; bool wide = false; };
     std::vector<Info> snapshot() const
     {
         const juce::ScopedLock sl (lock);
@@ -77,7 +77,7 @@ public:
         v.reserve (items.size());
         for (auto& it : items)
             v.push_back ({ it.entry->id, it.entry->depth.load(), it.entry->pan.load(), it.entry->level.load(),
-                           it.entry->name, it.entry->colour, it.entry->master.load() });
+                           it.entry->name, it.entry->colour, it.entry->master.load(), it.entry->wide.load() });
         return v;
     }
 

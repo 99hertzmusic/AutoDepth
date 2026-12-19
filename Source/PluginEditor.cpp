@@ -81,13 +81,14 @@ void RoomDisplay::tick()
         const bool dragged = (e.id == draggingId) || (draggingOwn && e.id == proc.getId());
         if (it == shown.end())
         {
-            Shown s; s.pan = e.pan; s.depth = e.depth; s.level = e.level;
+            Shown s; s.pan = e.pan; s.depth = e.depth; s.level = e.level; s.wide = e.wide ? 1.0f : 0.0f;
             it = shown.emplace (e.id, s).first;
         }
         auto& s = it->second;
         if (dragged) { s.pan = e.pan; s.depth = e.depth; }
         else { s.pan += 0.3f * (e.pan - s.pan); s.depth += 0.3f * (e.depth - s.depth); }
         s.level += 0.35f * (e.level - s.level);
+        s.wide += 0.3f * ((e.wide ? 1.0f : 0.0f) - s.wide);
         s.name = e.name; s.colour = e.colour; s.alive = true;
     }
     for (auto it = shown.begin(); it != shown.end();)
@@ -123,11 +124,11 @@ void RoomDisplay::paint (juce::Graphics& g)
     }
     else
     {
-        const auto c = adp::cuesFor (proc.getDepth(), proc.getKeepLevel());
+        const auto c = adp::cuesFor (proc.getDepth(), proc.getKeepLevel(), proc.getWide() ? 1.0f : 0.0f);
         const juce::String line = "AIR " + signedDb (c.shelfDb + c.airDb) + dot + "PRESENCE " + signedDb (c.presenceDb) + dot
                                 + "ATTACK " + juce::String ((int) std::round (c.attack * 100.0f)) + "%" + dot
                                 + "ROOM " + juce::String ((int) std::round (c.roomWet / 0.9f * 100.0f)) + "%" + dot
-                                + "WIDTH " + juce::String ((int) std::round (c.width * 100.0f)) + "%" + dot
+                                + "WIDTH " + juce::String ((int) std::round (c.width * 100.0f)) + "%" + (proc.getWide() ? juce::String (" WIDE") : juce::String()) + dot
                                 + "LEVEL " + signedDb (c.levelDb);
         glowText (g, line, top, juce::Justification::centred, Pal::accent.withAlpha (0.85f));
     }
@@ -222,6 +223,16 @@ RoomDisplay::Label RoomDisplay::paintSound (juce::Graphics& g, const Shown& s, b
         juce::ColourGradient haze (c0.withAlpha (0.16f * back * alpha), p.x, p.y, c0.withAlpha (0.0f), p.x + hr, p.y, true);
         g.setGradientFill (haze);
         g.fillEllipse (p.x - hr, p.y - hr, hr * 2, hr * 2);
+    }
+    // WIDE: the sound spreads across the room, drawn as a wide flat halo
+    if (s.wide > 0.01f)
+    {
+        const float wx = R * (2.2f + 3.2f * s.wide), wy = R * 0.75f;
+        juce::ColourGradient band (c0.withAlpha (0.42f * s.wide * alpha), p.x, p.y, c0.withAlpha (0.0f), p.x + wx, p.y, true);
+        g.setGradientFill (band);
+        g.fillEllipse (p.x - wx, p.y - wy, wx * 2, wy * 2);
+        g.setColour (c0.withAlpha (0.55f * s.wide * alpha));
+        g.drawEllipse (p.x - wx * 0.8f, p.y - wy * 0.8f, wx * 1.6f, wy * 1.6f, 1.2f);
     }
     // glow + core (sharper when close)
     const float glowR = R * (2.0f - 0.6f * back);
@@ -356,7 +367,7 @@ AutoDepthAudioProcessorEditor::AutoDepthAudioProcessorEditor (AutoDepthAudioProc
     laf = std::make_unique<HardwareLookAndFeel>();
     setLookAndFeel (laf.get());
     addAndMakeVisible (room);
-    for (auto* b : { &trackKey, &masterKey, &closerKey, &furtherKey, &keepKey, &renameKey, &centreKey })
+    for (auto* b : { &trackKey, &masterKey, &closerKey, &furtherKey, &keepKey, &wideKey, &renameKey, &centreKey })
         addAndMakeVisible (b);
     for (int i = 0; i < (int) swatches.size(); ++i)
     {
@@ -379,12 +390,14 @@ AutoDepthAudioProcessorEditor::AutoDepthAudioProcessorEditor (AutoDepthAudioProc
         else proc.setDepthPan (proc.getDepth(), 0.0f, -1);
     };
     keepKey.onClick    = [this] { proc.setKeepLevel (! proc.getKeepLevel()); refreshKeys(); };
+    wideKey.onClick    = [this] { proc.setWide (! proc.getWide()); refreshKeys(); };
     renameKey.onClick  = [this] { startRename(); };
     room.onSelectionChanged = [this] { refreshKeys(); };
 
     trackKey.setTooltip ("This track: drag its sound forward, back, left or right.");
     masterKey.setTooltip ("Put this one on your master: see every AutoDepth in one room and move them from here.");
     keepKey.setTooltip ("Moving back keeps the same loudness instead of getting quieter.");
+    wideKey.setTooltip ("Moving back keeps the sound wide: it sits at the back but spreads across the room.");
 
     styleBox (nameBox, "TRACK NAME");
     nameBox.setFont (Fonts::silkBold (24.0f, 0.1f));
@@ -423,6 +436,8 @@ void AutoDepthAudioProcessorEditor::refreshKeys()
     masterKey.setToggleState (m, juce::dontSendNotification);
     keepKey.setToggleState (proc.getKeepLevel(), juce::dontSendNotification);
     keepKey.setVisible (! m);
+    wideKey.setToggleState (proc.getWide(), juce::dontSendNotification);
+    wideKey.setVisible (! m);
     renameKey.setVisible (! m);
     for (int i = 0; i < (int) swatches.size(); ++i)
     {
@@ -458,7 +473,7 @@ void AutoDepthAudioProcessorEditor::timerCallback()
     room.tick();
     repaint (ledArea);
     repaint (nameArea);
-    if (keepKey.getToggleState() != proc.getKeepLevel()) refreshKeys();
+    if (keepKey.getToggleState() != proc.getKeepLevel() || wideKey.getToggleState() != proc.getWide()) refreshKeys();
     if (trackKey.getToggleState() == proc.isMaster()) refreshKeys();
 }
 
@@ -475,7 +490,8 @@ void AutoDepthAudioProcessorEditor::resized()
     closerKey.setBounds (430, y, 116, h);
     furtherKey.setBounds (554, y, 116, h);
     centreKey.setBounds (678, y, 104, h);
-    keepKey.setBounds (W - padX - 214, y, 214, h);
+    wideKey.setBounds (790, y, 96, h);
+    keepKey.setBounds (894, y, W - padX - 894, h);
     swatchArea = { padX + 78, 642, 8 * 34, 30 };
     for (int i = 0; i < (int) swatches.size(); ++i)
         swatches[(size_t) i].setBounds (swatchArea.getX() + i * 34, swatchArea.getY(), 30, 30);

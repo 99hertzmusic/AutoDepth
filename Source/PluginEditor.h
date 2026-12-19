@@ -28,7 +28,7 @@ public:
     std::function<void()> onSelectionChanged;
 
 private:
-    struct Shown { float pan = 0, depth = 25, level = 0; juce::String name; int colour = 0; bool alive = true; };
+    struct Shown { float pan = 0, depth = 25, level = 0, wide = 0; juce::String name; int colour = 0; bool alive = true; };
     void paintRoom (juce::Graphics&, juce::Rectangle<float>);
     struct Label { juce::String text; juce::Point<float> at; float r = 0, fs = 12; juce::Colour colour; int priority = 0; };
     Label paintSound (juce::Graphics&, const Shown&, bool mine, bool dim, bool selected);
@@ -69,7 +69,7 @@ private:
     juce::TooltipWindow tooltips { this, 600 };
     RoomDisplay room;
     juce::TextButton trackKey { "TRACK" }, masterKey { "MASTER" }, closerKey { "CLOSER" }, furtherKey { "FURTHER" },
-                     keepKey { "KEEP LEVEL" }, renameKey { "RENAME" }, centreKey { "CENTRE" };
+                     keepKey { "KEEP LEVEL" }, wideKey { "WIDE" }, renameKey { "RENAME" }, centreKey { "CENTRE" };
     std::array<SwatchButton, AutoDepthAudioProcessor::numColours> swatches;
     juce::TextEditor nameBox;
     juce::Image background;
