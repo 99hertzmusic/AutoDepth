@@ -1,11 +1,12 @@
 // AutoDepth offline tests (not shipped).
-//   AutoDepthTest <outdir> [only]   every test (or one group: identity cues impulse low clicks mono wide cpu alloc link state ui demo)
+//   AutoDepthTest <outdir> [only]   every test (or one group: identity cues impulse low clicks mono wide ms learn cpu alloc link state ui demo)
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_dsp/juce_dsp.h>
 #include "../Source/PluginProcessor.h"
 #include "../Source/PluginEditor.h"
 #include "DepthEngine_v010.h"
+#include "DepthEngine_v011.h"
 #include <atomic>
 #include <cstdio>
 #include <new>
@@ -26,6 +27,7 @@ void operator delete (void* p, std::size_t) noexcept { std::free (p); }
 void operator delete[] (void* p, std::size_t) noexcept { std::free (p); }
 
 using APP = AutoDepthAudioProcessor;
+using adp::Biquad;
 using Buf = juce::AudioBuffer<float>;
 static double SR = 48000.0;
 static constexpr int BS = 512;
@@ -558,6 +560,423 @@ static void wideTests()
     }
 }
 
+// ── 9b. WIDE mid/side (0.2) ──────────────────────────────────────────────────
+template <typename E>
+static Buf renderWide (const Buf& in, const std::vector<float>& depthPerBlock, bool wide, bool keep = false)
+{
+    E e; e.setTarget (depthPerBlock[0], 0.0f, keep, wide); e.prepare (SR, BS);
+    Buf out = in;
+    int blk = 0;
+    for (int s = 0; s < out.getNumSamples(); s += BS, ++blk)
+    {
+        const int n = juce::jmin (BS, out.getNumSamples() - s);
+        e.setTarget (depthPerBlock[(size_t) juce::jmin (blk, (int) depthPerBlock.size() - 1)], 0.0f, keep, wide);
+        e.process (out.getWritePointer (0, s), out.getWritePointer (1, s), n);
+    }
+    return out;
+}
+static double bandDb (const std::vector<float>& v, double lo, double hi) { return db (bandEnergy (v.data(), (int) v.size(), lo, hi)); }
+
+static void msTests()
+{
+    std::printf ("\n== WIDE pushes back in mid/side ==\n");
+    // source: wide noise above 400 Hz + a mono low end (60 + 150 Hz)
+    const int n = (int) (5.0 * SR);
+    Buf src (2, n);
+    {
+        auto wideN = noise (5.0, true, 71), common = noise (5.0, false, 72);
+        Biquad h[2][2];
+        for (int c = 0; c < 2; ++c) { h[c][0].highPass (SR, 400.0); h[c][1].highPass (SR, 400.0); }
+        for (int i = 0; i < n; ++i)
+        {
+            const float lowv = 0.25f * std::sin (juce::MathConstants<float>::twoPi * 60.0f * (float) i / (float) SR)
+                             + 0.12f * std::sin (juce::MathConstants<float>::twoPi * 150.0f * (float) i / (float) SR);
+            for (int c = 0; c < 2; ++c)
+            {
+                const float x = 0.5f * wideN.getSample (c, i) + 0.6f * common.getSample (c, i);
+                src.setSample (c, i, h[c][1].process (h[c][0].process (x, 0), 0) + lowv);
+            }
+        }
+    }
+    const std::vector<float> d100 { 100.0f };
+    auto now = renderWide<adp::Engine> (src, d100, true), was = renderWide<adp011::Engine> (src, d100, true);
+    auto mN = mono (now), mW = mono (was), sN = mono (now, true), sW = mono (was, true);
+    const double midDip = bandDb (mN, 700.0, 2500.0) - bandDb (mW, 700.0, 2500.0);
+    const double sideAll = bandDb (sN, 500.0, 12000.0) - bandDb (sW, 500.0, 12000.0);
+    // the side lift on its own: a side-only source (L = -R) has no mid, so no room - only the direct side
+    double sideUp = 0, sideUpLow = 0;
+    {
+        auto sOnly = src;
+        for (int i = 0; i < n; ++i) { const float sd = 0.5f * (src.getSample (0, i) - src.getSample (1, i)); sOnly.setSample (0, i, sd); sOnly.setSample (1, i, -sd); }
+        auto a = renderWide<adp::Engine> (sOnly, d100, true), b = renderWide<adp011::Engine> (sOnly, d100, true);
+        auto sa = mono (a, true), sb = mono (b, true);
+        sideUp = bandDb (sa, 500.0, 12000.0) - bandDb (sb, 500.0, 12000.0);
+        sideUpLow = bandDb (sa, 400.0, 500.0) - bandDb (sb, 400.0, 500.0);
+    }
+    const double midLow = bandDb (mN, 40.0, 180.0) - bandDb (mW, 40.0, 180.0);
+    const double sideLow = bandDb (sN, 20.0, 200.0) - bandDb (sW, 20.0, 200.0);
+    const double sideSub = bandDb (sN, 20.0, 120.0) - bandDb (mN, 20.0, 120.0);
+    check (midDip < -2.4 && midDip > -3.2, "WIDE on, depth 100: mid 700 Hz-2.5 kHz " + f2 (midDip) + " dB vs 0.1.1 (about -3)");
+    check (sideUp > 2.7 && sideUp < 3.2 && sideUpLow > 2.0, "WIDE on, depth 100: sides above 500 Hz " + f2 (sideUp) + " dB vs 0.1.1 (about +3; 400-500 Hz " + f2 (sideUpLow) + ")");
+    check (sideAll > 1.0, "WIDE on, depth 100, whole mix: sides " + f2 (sideAll) + " dB vs 0.1.1 (the room's side isn't lifted)");
+    check (std::abs (midLow) < 0.3, "WIDE on, depth 100: mid below 180 Hz " + f2 (midLow) + " dB vs 0.1.1 (unchanged)");
+    check (std::abs (sideLow) < 1.0 && sideSub < -50.0, "WIDE on, depth 100: side below 200 Hz " + f2 (sideLow) + " dB vs 0.1.1 (untouched), below 120 Hz " + f1 (sideSub) + " dB under the mid");
+    // every third-octave of the mono fold-down: within 3 dB of 0.1.1, nothing cancels
+    double worst = 0; double worstF = 0;
+    for (double f = 250.0; f < 16000.0; f *= 1.26)
+    {
+        const double d = bandDb (mN, f, f * 1.26) - bandDb (mW, f, f * 1.26);
+        if (d < worst) { worst = d; worstF = f; }
+    }
+    check (worst > -3.1, "mono fold-down, every third-octave 250 Hz-16 kHz: worst " + f2 (worst) + " dB at " + juce::String ((int) worstF) + " Hz (within 3 dB, no cancelling)");
+    // depth 62 (half way back): half the move
+    {
+        const std::vector<float> d62 { 62.5f };
+        auto a = renderWide<adp::Engine> (src, d62, true), b = renderWide<adp011::Engine> (src, d62, true);
+        auto ma = mono (a), mb = mono (b);
+        const double dip = bandDb (ma, 700.0, 2500.0) - bandDb (mb, 700.0, 2500.0);
+        check (dip < -1.1 && dip > -1.9, "WIDE on, half way back: mid dip " + f2 (dip) + " dB (scales with distance)");
+    }
+    // forward of AS IS: no mid/side change
+    {
+        const std::vector<float> d10 { 10.0f };
+        auto a = renderWide<adp::Engine> (src, d10, true), b = renderWide<adp011::Engine> (src, d10, true);
+        float md = 0;
+        for (int c = 0; c < 2; ++c) for (int i = 0; i < n; ++i) md = juce::jmax (md, std::abs (a.getSample (c, i) - b.getSample (c, i)));
+        check (md == 0.0f, "WIDE on, in front of AS IS: same as 0.1.1 bit for bit (max diff " + juce::String (md, 10) + ")");
+    }
+    // a mono source: the side lift has nothing to lift
+    {
+        auto m = noise (4.0, false, 73);
+        auto a = renderWide<adp::Engine> (m, d100, true), b = renderWide<adp011::Engine> (m, d100, true);
+        auto sa = mono (a, true), sb = mono (b, true);
+        const double extra = bandDb (sa, 300.0, 12000.0) - bandDb (sb, 300.0, 12000.0);
+        check (extra < 0.5, "mono source, WIDE on, depth 100: side " + f2 (extra) + " dB vs 0.1.1 (no fake width added)");
+    }
+    // WIDE off: 0.1.1 bit for bit (still depths and a sweep)
+    {
+        auto in = noise (3.0, true, 74);
+        float md = 0;
+        std::vector<float> sweep;
+        for (int i = 0; i < 300; ++i) sweep.push_back ((float) (50.0 + 50.0 * std::sin (i * 0.07)));
+        for (auto dp : { std::vector<float> { 0.0f }, std::vector<float> { 60.0f }, std::vector<float> { 100.0f }, sweep })
+            for (bool keep : { false, true })
+            {
+                auto a = renderWide<adp::Engine> (in, dp, false, keep), b = renderWide<adp011::Engine> (in, dp, false, keep);
+                for (int c = 0; c < 2; ++c) for (int i = 0; i < a.getNumSamples(); ++i) md = juce::jmax (md, std::abs (a.getSample (c, i) - b.getSample (c, i)));
+            }
+        check (md == 0.0f, "WIDE off: AutoDepth 0.1.1 bit for bit (3 depths + a sweep, KEEP LEVEL off/on, max diff " + juce::String (md, 10) + ")");
+    }
+    // automating depth + switching WIDE on a tone: no clicks
+    {
+        const int nn = (int) (6.0 * SR);
+        Buf b (2, nn);
+        for (int i = 0; i < nn; ++i)
+        {
+            const float v = 0.3f * std::sin (juce::MathConstants<float>::twoPi * 440.0f * (float) i / (float) SR);
+            const float w = 0.2f * std::sin (juce::MathConstants<float>::twoPi * 660.0f * (float) i / (float) SR);
+            b.setSample (0, i, v + w); b.setSample (1, i, v - w);
+        }
+        auto p = makeProc (25.0f);
+        juce::MidiBuffer mm;
+        int blk = 0;
+        for (int s = 0; s < nn; s += BS, ++blk)
+        {
+            setDepth (*p, (float) (62.5 + 37.5 * std::sin (blk * 0.02)));
+            if (blk % 50 == 25) setWideParam (*p, (blk / 50) % 2 == 0);
+            Buf view (b.getArrayOfWritePointers(), 2, s, juce::jmin (BS, nn - s));
+            p->processBlock (view, mm);
+        }
+        auto m1 = mono (b), s1 = mono (b, true);
+        const double hf = bandEnergy (m1.data(), nn, 7000.0, 20000.0) + bandEnergy (s1.data(), nn, 7000.0, 20000.0);
+        const double tot = bandEnergy (m1.data(), nn, 20.0, 20000.0) + bandEnergy (s1.data(), nn, 20.0, 20000.0);
+        check (db (hf / tot) < -60.0, "tones, depth automated 25-100 + WIDE switched 6 times: energy above 7 kHz " + f1 (db (hf / tot)) + " dB (< -60, no clicks)");
+    }
+    // the readout shows the move
+    {
+        const auto c = adp::cuesFor (100.0f, false, 1.0f), c2 = adp::cuesFor (100.0f, false, 0.0f), c3 = adp::cuesFor (10.0f, false, 1.0f);
+        check (std::abs (c.midDb + 3.0f) < 0.01f && std::abs (c.sideDb - 3.0f) < 0.01f && c2.midDb == 0.0f && c3.midDb == 0.0f,
+               "cues: WIDE far back = MID " + f1 (c.midDb) + " dB, SIDES +" + f1 (c.sideDb) + " dB; WIDE off / in front = 0");
+    }
+}
+
+// ── 9c. LEARN ────────────────────────────────────────────────────────────────
+// A test sound with a known treatment. amount 0 = dry, bright, sharp attack (front); 1 = dark, roomy, soft (back).
+static Buf treatedDrums (float amount, unsigned seed, double secs = 10.0)
+{
+    const int n = (int) (secs * SR);
+    Buf b (2, n);
+    std::mt19937 rng (seed); std::normal_distribution<float> nd (0.0f, 1.0f);
+    const double hit = 0.25;                                  // 4 hits a second
+    const float attackS = 0.0005f + 0.03f * amount;           // soft attack at the back
+    const double lpHz = 18000.0 * std::pow (2400.0 / 18000.0, (double) amount);
+    Biquad lp[2][2];
+    for (int c = 0; c < 2; ++c) for (int k = 0; k < 2; ++k) lp[c][k].lowPass (SR, juce::jmin (lpHz, SR * 0.45));
+    for (int i = 0; i < n; ++i)
+    {
+        const double t = std::fmod (i / SR, hit);
+        const float env = (float) (juce::jmin (1.0, t / attackS) * std::exp (-t / 0.045));
+        const float a = nd (rng), c2 = nd (rng);
+        for (int c = 0; c < 2; ++c)
+        {
+            const float x = 0.3f * env * (0.8f * a + 0.2f * (c == 0 ? c2 : -c2));
+            b.setSample (c, i, lp[c][1].process (lp[c][0].process (x, 0), 0));
+        }
+    }
+    if (amount > 0.0f)   // room
+    {
+        juce::Reverb rv; rv.setSampleRate (SR);
+        juce::Reverb::Parameters p; p.roomSize = 0.55f + 0.3f * amount; p.damping = 0.4f; p.wetLevel = 1.0f; p.dryLevel = 0.0f; p.width = 1.0f;
+        rv.setParameters (p);
+        Buf wet = b;
+        rv.processStereo (wet.getWritePointer (0), wet.getWritePointer (1), n);
+        const float w = 0.9f * amount;
+        for (int c = 0; c < 2; ++c)
+            for (int i = 0; i < n; ++i) b.setSample (c, i, (1.0f - 0.4f * amount) * b.getSample (c, i) + w * 0.35f * wet.getSample (c, i));
+    }
+    return b;
+}
+// a pad/synth with a known treatment (sustained, so ROOM reads from the tails between chords)
+static Buf treatedSynth (float amount, double secs = 10.0)
+{
+    const int n = (int) (secs * SR);
+    Buf b (2, n);
+    const double lpHz = 16000.0 * std::pow (2000.0 / 16000.0, (double) amount);
+    Biquad lp[2][2];
+    for (int c = 0; c < 2; ++c) for (int k = 0; k < 2; ++k) lp[c][k].lowPass (SR, juce::jmin (lpHz, SR * 0.45));
+    double ph[3] {};
+    const double fs[3] = { 220.0, 277.18, 329.63 };
+    const float attackS = 0.002f + 0.06f * amount;
+    for (int i = 0; i < n; ++i)
+    {
+        const double t = std::fmod (i / SR, 0.5);
+        const float env = (float) (juce::jmin (1.0, t / attackS) * (t < 0.2 ? 1.0 : std::exp (-(t - 0.2) / 0.01)));
+        float x = 0;
+        for (int v = 0; v < 3; ++v) { ph[v] += fs[v] / SR; ph[v] -= std::floor (ph[v]); x += (float) (2.0 * ph[v] - 1.0); }
+        x *= 0.1f * env;
+        for (int c = 0; c < 2; ++c) b.setSample (c, i, lp[c][1].process (lp[c][0].process (x, 0), 0));
+    }
+    if (amount > 0.0f)
+    {
+        juce::Reverb rv; rv.setSampleRate (SR);
+        juce::Reverb::Parameters p; p.roomSize = 0.6f + 0.3f * amount; p.damping = 0.4f; p.wetLevel = 1.0f; p.dryLevel = 0.0f; p.width = 1.0f;
+        rv.setParameters (p);
+        Buf wet = b;
+        rv.processStereo (wet.getWritePointer (0), wet.getWritePointer (1), n);
+        for (int c = 0; c < 2; ++c)
+            for (int i = 0; i < n; ++i) b.setSample (c, i, (1.0f - 0.4f * amount) * b.getSample (c, i) + 0.35f * amount * wet.getSample (c, i));
+    }
+    return b;
+}
+
+static void pump (int ms = 120) { juce::MessageManager::getInstance()->runDispatchLoopUntil (ms); }
+
+// learn a buffer on a fresh AutoDepth, return the processor (learned)
+static std::unique_ptr<APP> learnOn (const Buf& src, float depth = 25.0f)
+{
+    auto p = makeProc (depth);
+    p->startLearn();
+    Buf b = src;
+    run (*p, b);
+    pump();
+    return p;
+}
+
+static void learnTests()
+{
+    std::printf ("\n== LEARN: where does it already sit? ==\n");
+    // 1. dry bright sharp = front, dark roomy soft = back
+    float front = 0, back = 0;
+    {
+        auto pf = learnOn (treatedDrums (0.0f, 81)), pb = learnOn (treatedDrums (1.0f, 81));
+        const auto& hf = pf->getHeard(); const auto& hb = pb->getHeard();
+        front = hf.depth; back = hb.depth;
+        std::printf ("   dry drums:     depth %.1f  air %.1f pres %.1f rise %.1f ms gap %.1f width %.1f  -> %s\n", hf.depth, hf.airDb, hf.presenceDb, hf.riseMs, hf.gapDb, hf.widthDb, adp::heardWords (hf).toRawUTF8());
+        std::printf ("   treated drums: depth %.1f  air %.1f pres %.1f rise %.1f ms gap %.1f width %.1f  -> %s\n", hb.depth, hb.airDb, hb.presenceDb, hb.riseMs, hb.gapDb, hb.widthDb, adp::heardWords (hb).toRawUTF8());
+        check (pf->hasLearned() && pb->hasLearned(), "LEARN finishes after 8 s of sound");
+        check (front < 30.0f, "dry, bright, sharp drums learn as FRONT (" + f1 (front) + ", " + adp::sitsZone (front) + ")");
+        check (back > 65.0f, "same drums low-passed + reverb + soft attack learn as BACK (" + f1 (back) + ", " + adp::sitsZone (back) + ")");
+        check (adp::heardWords (hf).contains ("BRIGHT") && adp::heardWords (hf).contains ("DRY") && adp::heardWords (hf).contains ("SHARP"),
+               "dry drums read: " + adp::heardWords (hf));
+        check (adp::heardWords (hb).contains ("DARK") && adp::heardWords (hb).contains ("ROOM") && adp::heardWords (hb).contains ("SOFT"),
+               "treated drums read: " + adp::heardWords (hb));
+    }
+    // 2. five steps of treatment come out in order (drums and a synth)
+    for (int kind = 0; kind < 2; ++kind)
+    {
+        std::vector<float> d;
+        juce::String list;
+        for (int k = 0; k < 5; ++k)
+        {
+            const float amt = (float) k / 4.0f;
+            auto p = learnOn (kind == 0 ? treatedDrums (amt, 90 + (unsigned) k) : treatedSynth (amt));
+            d.push_back (p->getHeard().depth);
+            list << f1 (d.back()) << (k < 4 ? " < " : "");
+        }
+        bool ordered = true;
+        for (int k = 1; k < 5; ++k) ordered = ordered && d[(size_t) k] > d[(size_t) k - 1] + 2.0f;
+        check (ordered, juce::String (kind == 0 ? "drums" : "synth") + ", 5 steps dry -> treated learn in order: " + list);
+    }
+    // 3. LEARN never changes the audio (while listening, and after: the ball moves, the sound doesn't)
+    {
+        auto src = treatedDrums (0.3f, 95, 12.0);
+        auto a = makeProc (60.0f), b = makeProc (60.0f);
+        a->startLearn();
+        Buf oa = src, ob = src;
+        juce::MidiBuffer m;
+        float diffWhile = 0, diffAfter = 0;
+        bool finishedMidway = false;
+        for (int s = 0; s < oa.getNumSamples(); s += BS)
+        {
+            const int n = juce::jmin (BS, oa.getNumSamples() - s);
+            Buf va (oa.getArrayOfWritePointers(), 2, s, n), vb (ob.getArrayOfWritePointers(), 2, s, n);
+            a->processBlock (va, m); b->processBlock (vb, m);
+            float dmax = 0;
+            for (int c = 0; c < 2; ++c) for (int i = 0; i < n; ++i) dmax = juce::jmax (dmax, std::abs (va.getSample (c, i) - vb.getSample (c, i)));
+            if (a->hasLearned()) { diffAfter = juce::jmax (diffAfter, dmax); finishedMidway = true; }
+            else diffWhile = juce::jmax (diffWhile, dmax);
+            if (a->isLearning() == false && ! a->hasLearned()) pump (80);   // let the timer pick up the result
+        }
+        check (diffWhile == 0.0f, "while LEARNING the output is bit-identical to not learning (max diff " + juce::String (diffWhile, 10) + ")");
+        check (finishedMidway && diffAfter < 1.0e-4f, "after LEARN (ball moved from 60 to " + f1 (a->getDepth()) + ") the sound is the same (max diff " + juce::String (diffAfter, 7) + ")");
+    }
+    // 4. the learned spot is AS IS, bit for bit
+    {
+        auto p = learnOn (treatedDrums (0.6f, 96));
+        auto in = noise (3.0, true, 97), out = in;
+        run (*p, out);
+        float md = 0;
+        for (int c = 0; c < 2; ++c) for (int i = 0; i < in.getNumSamples(); ++i) md = juce::jmax (md, std::abs (in.getSample (c, i) - out.getSample (c, i)));
+        {
+            int firstBad = -1, bad = 0;
+            for (int i = 0; i < in.getNumSamples(); ++i) if (in.getSample (0, i) != out.getSample (0, i)) { if (firstBad < 0) firstBad = i; ++bad; }
+            std::printf ("   (eff %.6f depth %.6f spot %.6f first diff at %d, %d samples)\n", p->effectiveDepth(), p->getDepth(), p->getLearnedDepth(), firstBad, bad);
+        }
+        check (md == 0.0f && std::abs (p->getDepth() - p->getLearnedDepth()) < 0.02f,
+               "ball at the learned spot (" + f1 (p->getLearnedDepth()) + "): output = input bit for bit (max diff " + juce::String (md, 10) + ")");
+        // moving it back from there really pushes it back; moving to the front really pulls it forward
+        auto relAt = [&] (float d)
+        {
+            auto q = learnOn (treatedDrums (0.6f, 96));
+            q->setDepthPan (d, 0.0f, -1);
+            auto o = noise (3.0, true, 98); run (*q, o);
+            auto mm = mono (o);
+            return bandDb (mm, 6000.0, 16000.0);
+        };
+        auto o0 = noise (3.0, true, 98); auto m0 = mono (o0);
+        const double ref = bandDb (m0, 6000.0, 16000.0);
+        const double far = relAt (100.0f) - ref, near = relAt (0.0f) - ref;
+        check (far < -6.0 && near > 0.5, "from the learned spot: ball at 100 = top " + f1 (far) + " dB (back), ball at 0 = top +" + f1 (near) + " dB (front)");
+    }
+    // 5. LEARN ALL: one button on the master, every track listens, then they're ranked together
+    {
+        struct T { const char* name; float amt; float gain; };
+        const T ts[] = { { "VOCAL", 0.0f, 1.0f }, { "CHORDS", 0.3f, 1.0f }, { "SYNTH", 0.5f, 1.0f }, { "PAD", 0.8f, 1.0f }, { "BASS TOP", 1.0f, 1.0f } };
+        std::vector<std::unique_ptr<APP>> ps;
+        std::vector<Buf> srcs;
+        for (auto& t : ts) { ps.push_back (makeProc (25.0f)); ps.back()->setTrackName (t.name, true); srcs.push_back (treatedDrums (t.amt, 100 + (unsigned) srcs.size())); }
+        auto m = makeProc (25.0f); m->setMaster (true);
+        m->learnAll();
+        bool allListening = true;
+        for (auto& p : ps) allListening = allListening && p->isLearning();
+        check (allListening && m->isLearningAll(), "LEARN ALL on the master: all 5 tracks start listening at once");
+        juce::MidiBuffer mid;
+        for (int s = 0; s < srcs[0].getNumSamples(); s += BS)
+        {
+            for (size_t k = 0; k < ps.size(); ++k)
+            {
+                Buf v (srcs[k].getArrayOfWritePointers(), 2, s, juce::jmin (BS, srcs[k].getNumSamples() - s));
+                ps[k]->processBlock (v, mid);
+            }
+            if (s % (BS * 64) == 0) pump (5);
+        }
+        pump (300);
+        bool allLearned = true, atSpot = true, ordered = true;
+        juce::String order;
+        for (size_t k = 0; k < ps.size(); ++k)
+        {
+            allLearned = allLearned && ps[k]->hasLearned();
+            atSpot = atSpot && std::abs (ps[k]->getDepth() - ps[k]->getLearnedDepth()) < 0.05f;
+            if (k > 0) ordered = ordered && ps[k]->getDepth() > ps[k - 1]->getDepth();
+            order << ts[k].name << " " << f1 (ps[k]->getDepth()) << (k + 1 < ps.size() ? ", " : "");
+        }
+        check (allLearned && ! m->isLearningAll(), "every track learned and the master finished the round");
+        check (atSpot, "every dot moved to where its track sits (its AS IS spot)");
+        check (ordered, "ranked front to back in the order of their treatment: " + order);
+    }
+    // 6. ranked together: a quieter track sits further back than its own sound alone says
+    {
+        std::vector<adp::LearnedTrack> t { { 1, "A", 40.0f, -12.0f }, { 2, "B", 40.0f, -20.0f }, { 3, "C", 40.0f, -16.0f } };
+        const auto r = adp::rankTogether (t);
+        check (r[0] < r[2] && r[2] < r[1] && std::abs (r[2] - 40.0f) < 0.01f, "same sound, different levels: louder " + f1 (r[0]) + " / median " + f1 (r[2]) + " / quieter " + f1 (r[1]));
+    }
+    // 7. bunching
+    {
+        const auto w = adp::bunchWarning ({ { "VOCAL", 40.0f }, { "CHORDS", 42.0f }, { "SYNTH", 44.0f }, { "PAD", 46.0f }, { "BASS TOP", 48.0f }, { "KICK", 10.0f } });
+        check (w == "5 TRACKS AT THE SAME DEPTH: VOCAL, CHORDS, SYNTH, PAD, BASS TOP", "bunched: \"" + w + "\"");
+        const auto ok = adp::bunchWarning ({ { "A", 10.0f }, { "B", 30.0f }, { "C", 50.0f }, { "D", 70.0f } });
+        check (ok.isEmpty(), "spread out: no warning");
+    }
+    // 8. saved with the song; a song from before LEARN loads as not learned (old AS IS)
+    {
+        auto a = learnOn (treatedDrums (0.5f, 110));
+        a->setDepthPan (a->getLearnedDepth() + 10.0f, 0.2f, -1);
+        juce::MemoryBlock mb; a->getStateInformation (mb);
+        auto b = makeProc (25.0f);
+        b->setStateInformation (mb.getData(), (int) mb.getSize());
+        check (b->hasLearned() && std::abs (b->getLearnedDepth() - a->getLearnedDepth()) < 0.01f && std::abs (b->getDepth() - a->getDepth()) < 0.02f
+               && adp::heardWords (b->getHeard()) == adp::heardWords (a->getHeard()) && std::abs (b->effectiveDepth() - a->effectiveDepth()) < 0.02f,
+               "LEARN comes back with the song (spot " + f1 (b->getLearnedDepth()) + ", " + adp::heardWords (b->getHeard()) + ")");
+        auto xml = juce::AudioProcessor::getXmlFromBinary (mb.getData(), (int) mb.getSize());
+        for (auto key : { "learned", "learnedDepth", "learnedPan", "heardAir", "heardPresence", "heardCrest", "heardRise", "heardGap", "heardWidth", "heardLevel", "heardDepth" })
+            xml->removeAttribute (key);
+        xml->setAttribute ("mode", "track");
+        juce::MemoryBlock old; juce::AudioProcessor::copyXmlToBinary (*xml, old);
+        auto c = makeProc (60.0f);
+        c->setStateInformation (old.getData(), (int) old.getSize());
+        c->setDepthPan (25.0f, 0.0f, -1);
+        c->prepareToPlay (SR, BS);
+        auto in = noise (2.0, true, 111), out = in; run (*c, out);
+        float md = 0;
+        for (int ch = 0; ch < 2; ++ch) for (int i = 0; i < in.getNumSamples(); ++i) md = juce::jmax (md, std::abs (in.getSample (ch, i) - out.getSample (ch, i)));
+        check (! c->hasLearned() && md < 1.0e-5f, "a 0.1 song loads not learned: depth 25 is the old AS IS (max diff " + juce::String (md, 8) + ")");
+    }
+    // 9. real stems (if they're on the desktop)
+    {
+        const auto dir = juce::File::getSpecialLocation (juce::File::userHomeDirectory).getChildFile ("Desktop/My tracks & bounces");
+        std::vector<std::pair<juce::String, float>> got;
+        std::vector<float> gotTone;
+        for (auto name : { "kick.wav", "bass.wav" })
+        {
+            auto f = dir.getChildFile (name);
+            if (! f.existsAsFile()) { std::printf ("   (no %s, skipped)\n", name); continue; }
+            juce::AudioFormatManager fm; fm.registerBasicFormats();
+            std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (f));
+            if (r == nullptr) continue;
+            const int len = (int) juce::jmin ((juce::int64) (r->sampleRate * 40.0), r->lengthInSamples);
+            Buf one (2, len);
+            r->read (&one, 0, len, 0, true, true);
+            Buf b (2, (int) (r->sampleRate * 20.0));   // loop the stem to 20 s
+            for (int s0 = 0; s0 < b.getNumSamples(); s0 += len)
+                for (int c = 0; c < 2; ++c) b.copyFrom (c, s0, one, c, 0, juce::jmin (len, b.getNumSamples() - s0));
+            const double oldSR = SR; SR = r->sampleRate;
+            auto p = learnOn (b);
+            SR = oldSR;
+            const auto& h = p->getHeard();
+            std::printf ("   %s: depth %.1f (%s)  air %.1f pres %.1f rise %.1f ms (crest %.1f) gap %.1f width %.1f level %.1f -> %s\n", name, h.depth, adp::sitsZone (h.depth).toRawUTF8(),
+                         h.airDb, h.presenceDb, h.riseMs, h.crestDb, h.gapDb, h.widthDb, h.levelDb, adp::heardWords (h).toRawUTF8());
+            check (p->hasLearned() && h.depth >= 0.0f && h.depth <= 100.0f && std::isfinite (h.airDb) && std::isfinite (h.gapDb), juce::String (name) + " learns (" + f1 (h.depth) + ")");
+            got.push_back ({ name, h.farAttack });
+            gotTone.push_back (h.airDb);
+        }
+        if (got.size() == 2)
+        {
+            check (got[0].second < got[1].second, "kick reads a sharper attack than the bass (soft-attack score " + f2 (got[0].second) + " vs " + f2 (got[1].second) + ")");
+            check (gotTone[0] > gotTone[1], "the bass reads darker than the kick (air " + f1 (gotTone[0]) + " vs " + f1 (gotTone[1]) + " dB)");
+        }
+    }
+}
+
 // ── 10. state ────────────────────────────────────────────────────────────────
 static void stateTests()
 {
@@ -677,6 +1096,81 @@ static void uiTests()
         for (int i = 0; i < 40; ++i) e->getRoom().tick();
         snapshot (*ed, "4 master view - chords dragged forward");
     }
+    ps.clear();   // the room is empty again for the LEARN screens
+    // LEARN: listening, then learned
+    {
+        auto p = makeProc (25.0f);
+        p->setTrackName ("Chords", true); p->setColour (3);
+        std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
+        auto* e = dynamic_cast<AutoDepthAudioProcessorEditor*> (ed.get());
+        p->startLearn();
+        auto part = treatedSynth (0.45f, 3.3);
+        run (*p, part);
+        pump (100);   // the processor's own timer publishes the progress
+        for (int i = 0; i < 40; ++i) { e->timerCallback(); }
+        check (noOverlaps (*ed), "LEARNING: no controls overlap");
+        snapshot (*ed, "6 track view - LEARNING");
+        auto rest = treatedSynth (0.45f, 8.0);
+        run (*p, rest);
+        pump();
+        for (int i = 0; i < 40; ++i) e->timerCallback();
+        snapshot (*ed, "7 track view - learned, ball on the spot (AS IS)");
+        p->setDepthPan (juce::jmin (100.0f, p->getLearnedDepth() + 28.0f), 0.25f, -1);
+        p->setWide (true);
+        for (int i = 0; i < 40; ++i) e->timerCallback();
+        check (noOverlaps (*ed), "learned: no controls overlap");
+        snapshot (*ed, "8 track view - learned, pushed back with WIDE (YOU ARE HERE ghost)");
+    }
+    // MASTER: LEARN ALL, bunched tracks, BEFORE / NOW
+    {
+        struct T2 { const char* name; float amt; int colour; float pan; };
+        const T2 t2[] = { { "Vocal", 0.42f, 5, 0.0f }, { "Chords", 0.45f, 3, -0.4f }, { "Synth", 0.48f, 4, 0.35f }, { "Pad", 0.46f, 6, 0.6f },
+                          { "Bass top", 0.44f, 1, -0.15f }, { "Kick", 0.0f, 0, 0.0f } };
+        std::vector<std::unique_ptr<APP>> qs;
+        std::vector<Buf> srcs;
+        for (auto& t : t2)
+        {
+            qs.push_back (makeProc (25.0f, t.pan));
+            qs.back()->setTrackName (t.name, true); qs.back()->setColour (t.colour);
+            srcs.push_back (treatedDrums (t.amt, 300 + (unsigned) srcs.size(), 10.0));
+        }
+        auto m = makeProc (25.0f); m->setMaster (true);
+        std::unique_ptr<juce::AudioProcessorEditor> ed (m->createEditor());
+        auto* e = dynamic_cast<AutoDepthAudioProcessorEditor*> (ed.get());
+        m->learnAll();
+        juce::MidiBuffer mid;
+        const int half = (int) (4.0 * SR);
+        for (int s0 = 0; s0 < half; s0 += BS)
+            for (size_t k = 0; k < qs.size(); ++k)
+            {
+                Buf v (srcs[k].getArrayOfWritePointers(), 2, s0, BS);
+                qs[k]->processBlock (v, mid);
+            }
+        pump (50);
+        for (int i = 0; i < 40; ++i) e->timerCallback();
+        check (noOverlaps (*ed), "MASTER LEARN ALL: no controls overlap");
+        check (e->getRoom().bunching.isEmpty(), "no bunching warning while still listening");
+        snapshot (*ed, "9 master view - LEARN ALL listening");
+        for (int s0 = half; s0 + BS <= srcs[0].getNumSamples(); s0 += BS)
+            for (size_t k = 0; k < qs.size(); ++k)
+            {
+                Buf v (srcs[k].getArrayOfWritePointers(), 2, s0, BS);
+                qs[k]->processBlock (v, mid);
+            }
+        pump (300);
+        for (int i = 0; i < 40; ++i) e->timerCallback();
+        check (e->getRoom().bunching.contains ("TRACKS AT THE SAME DEPTH"), "MASTER after LEARN ALL warns: \"" + e->getRoom().bunching + "\"");
+        snapshot (*ed, "10 master view - learned, 5 tracks bunched");
+        // spread them out, then compare BEFORE / NOW
+        const float spread[] = { 8.0f, 45.0f, 62.0f, 88.0f, 30.0f };
+        for (int k = 0; k < 5; ++k) qs[(size_t) k]->setDepthPan (spread[k], qs[(size_t) k]->getPan(), -1);
+        for (int i = 0; i < 40; ++i) e->timerCallback();
+        check (e->getRoom().bunching.isEmpty(), "spread out: the warning goes away");
+        snapshot (*ed, "11 master view - NOW (spread out)");
+        e->getRoom().showBefore = true;
+        for (int i = 0; i < 40; ++i) e->timerCallback();
+        snapshot (*ed, "12 master view - BEFORE (where they sat)");
+    }
 }
 
 // ── 12. demo ─────────────────────────────────────────────────────────────────
@@ -788,6 +1282,8 @@ int main (int argc, char** argv)
     if (want ("clicks"))   clickTests();
     if (want ("mono"))     monoTests();
     if (want ("wide"))     wideTests();
+    if (want ("ms"))       msTests();
+    if (want ("learn"))    learnTests();
     if (want ("alloc"))    allocTests();
     if (want ("link"))     linkTests();
     if (want ("state"))    stateTests();

@@ -6,6 +6,9 @@
 //          (or level-matched with KEEP LEVEL).
 //   WIDE (0..1): moving back keeps the full width, and the reflections + room spread wide instead of
 //          narrowing (the 'wide but at the back' sound). WIDE 0 = the original behaviour, bit for bit.
+//          Behind AS IS, WIDE also works in mid/side: the MID dips around 300 Hz-5 kHz (up to -3 dB at the far
+//          back) and the SIDES lift above ~250 Hz (up to +3 dB). Nothing below ~200 Hz; no side is invented
+//          from a mono source (the lift only scales side that is already there).
 //   Front: a small presence + top lift, a touch of saturation on the attack, slightly louder, fully dry.
 // Nothing below ~120 Hz is widened, reverberated, saturated or shaped: the low end only follows the level.
 // Zero latency. No allocation in process() (everything is sized in prepare()).
@@ -33,6 +36,7 @@ struct Cues
     float levelDb = 0;
     float roomLowpassHz = 7000;
     float wide = 0;                 // 0..1
+    float midDb = 0, sideDb = 0;    // WIDE behind AS IS: mid dip 300 Hz-5 kHz, side lift above 250 Hz
 };
 
 inline Cues cuesFor (float depth, bool keepLevel, float wide = 0.0f)
@@ -55,6 +59,11 @@ inline Cues cuesFor (float depth, bool keepLevel, float wide = 0.0f)
     c.levelDb    = keepLevel ? (6.3f * std::sqrt (b) - 1.5f * f) : (-5.0f * b + 1.0f * f);   // KEEP LEVEL makes up the lost top/width
     if (keepLevel && c.wide > 0.0f) c.levelDb -= 1.2f * b * c.wide;                        // ...less to make up when the width stays
     c.roomLowpassHz = 7500.0f - 4000.0f * b;
+    if (c.wide > 0.0f)
+    {
+        c.midDb  = -3.0f * b * c.wide;
+        c.sideDb =  3.0f * b * c.wide;
+    }
     return c;
 }
 
@@ -120,6 +129,7 @@ public:
         for (auto& h : hpMid) h.highPass (sr, 160.0);   // 36 dB/oct: no low end in the room
         for (auto& h : hpErSide) h.highPass (sr, 200.0);
         for (auto& h : hpRoomSide) h.highPass (sr, 200.0);
+        msMidHp.highPass (sr, 300.0); msMidLp.lowPass (sr, 5000.0); msSideHp.highPass (sr, 250.0);
         reverb.setSampleRate (sr);
         juce::Reverb::Parameters p;
         p.roomSize = 0.5f; p.damping = 0.55f; p.wetLevel = 1.0f; p.dryLevel = 0.0f; p.width = 0.9f; p.freezeMode = 0.0f;
@@ -136,6 +146,7 @@ public:
         for (auto* a : { &hpMid, &hpLow, &hpSide }) for (auto& h : *a) h.reset();
         for (auto& h : hpErSide) h.reset();
         for (auto& h : hpRoomSide) h.reset();
+        msMidHp.reset(); msMidLp.reset(); msSideHp.reset();
         std::fill (delay.begin(), delay.end(), 0.0f);
         writePos = 0;
         reverb.reset();
@@ -156,6 +167,12 @@ public:
         keepLevel = keep;
     }
     float currentDepth() const { return curDepth; }
+    // Sitting still exactly at AS IS, centred: the output is the input (used for a bit-exact learned spot).
+    bool settledAsIs() const
+    {
+        return curDepth == asIsDepth && targetDepth == asIsDepth && curPan == 0.0f && targetPan == 0.0f
+            && curWide == targetWide && ! reverbActive && prevGains.er == 0.0f && prevGains.wet == 0.0f;
+    }
 
     // In place. numChannels 1 or 2.
     void process (float* L, float* R, int n)
@@ -169,7 +186,7 @@ public:
     }
 
 private:
-    struct Gains { float sat = 0, attack = 1, width = 1, er = 0, wet = 0, level = 1, panL = 1, panR = 1, cross = 0.35f, wide = 0; };
+    struct Gains { float sat = 0, attack = 1, width = 1, er = 0, wet = 0, level = 1, panL = 1, panR = 1, cross = 0.35f, wide = 0, mid = 1, side = 1; };
 
     static Gains gainsFor (const Cues& c, float pan)
     {
@@ -178,6 +195,8 @@ private:
         g.cross = 0.35f - 0.6f * c.wide;
         g.wide = c.wide;   // reflections: shared between sides (narrow) or opposite (wide)
         g.level = juce::Decibels::decibelsToGain (c.levelDb);
+        if (c.midDb != 0.0f)  g.mid  = juce::Decibels::decibelsToGain (c.midDb);
+        if (c.sideDb != 0.0f) g.side = juce::Decibels::decibelsToGain (c.sideDb);
         const float a = (pan + 1.0f) * juce::MathConstants<float>::pi * 0.25f;   // equal power, centre = unity
         g.panL = std::cos (a) * juce::MathConstants<float>::sqrt2;
         g.panR = std::sin (a) * juce::MathConstants<float>::sqrt2;
@@ -231,6 +250,9 @@ private:
             const float preSamples = (float) (c.erPreMs * 0.001 * sr);
             prevPre = prevPre < 0 ? preSamples : prevPre;
             const float pre0 = prevPre, pre1 = preSamples;
+            const bool ms = stereo && (g0.mid != 1.0f || g1.mid != 1.0f || g0.side != 1.0f || g1.side != 1.0f);
+            if (! ms && msRunning) { msMidHp.reset(); msMidLp.reset(); msSideHp.reset(); }
+            msRunning = ms;
 
             for (int k = 0; k < m; ++k)
             {
@@ -268,6 +290,12 @@ private:
                     side -= (1.0f - wid) * hp3 (hpSide, side, 0);
                 else if (stereo)
                     hp3 (hpSide, side, 0);   // keep the filter's state current
+                if (ms)   // WIDE behind AS IS: dip the mid band, lift the sides above ~250 Hz (both scale with distance).
+                {         // The room is fed from the dipped mid, so it dips too; the side lift only scales side already there.
+                    const float mg = lerp (g0.mid, g1.mid), sg = lerp (g0.side, g1.side);
+                    mid  += (mg - 1.0f) * msMidLp.process (msMidHp.process (mid, 0), 0);
+                    side += (sg - 1.0f) * msSideHp.process (side, 0);
+                }
                 dryL[(size_t) i] = mid + side;
                 dryR[(size_t) i] = mid - side;
                 // early reflections from the mid above 160 Hz
@@ -357,6 +385,8 @@ private:
     Biquad shelf, air, pres, roomLp;
     std::array<Biquad, 3> hpMid, hpLow, hpSide;
     std::array<Biquad, 2> hpErSide, hpRoomSide;
+    Biquad msMidHp, msMidLp, msSideHp;
+    bool msRunning = false;
     static float hp3 (std::array<Biquad, 3>& h, float x, int ch) noexcept { return h[2].process (h[1].process (h[0].process (x, ch), ch), ch); }
     std::vector<float> dryL, dryR, erL, erR, gWet, gLvl, gPanL, gPanR, delay;
     int delayLen = 1, writePos = 0;

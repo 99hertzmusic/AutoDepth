@@ -4,6 +4,8 @@
 #include <atomic>
 #include "DepthEngine.h"
 #include "Registry.h"
+#include "Learner.h"
+#include "Ranking.h"
 
 // AutoDepth: put a track in front of or behind the others.
 //  TRACK (default): drag the sound in the room. DEPTH moves every distance cue at once (see DepthEngine.h).
@@ -58,6 +60,31 @@ public:
 
     void moveFromMaster (float depth, float pan, int gestureStage) override { setDepthPan (depth, pan, gestureStage); }
 
+    // LEARN (message thread): listen to the track (audio untouched) and show where it already sits.
+    void  startLearn (int round = 0) override;
+    void  stopLearn() override;
+    void  applyLearned (float depth) override;      // MASTER ranked it: this is the new AS IS spot
+    bool  isLearning() const       { return learner.isLearning(); }
+    float getLearnProgress() const { return learner.getProgress(); }
+    bool  hasLearned() const       { return learned; }
+    float getLearnedDepth() const  { return learnedDepth; }      // the room spot that is AS IS
+    float getLearnedPan() const    { return learnedPan; }
+    const adp::Heard& getHeard() const { return heard; }
+    float effectiveDepth() const
+    {
+        const float e = adp::effectiveDepth (getDepth(), learned, learnedDepth);
+        return learned && std::abs (e - adp::asIsDepth) < 0.05f ? adp::asIsDepth : e;
+    }
+    juce::String zoneFor (float roomDepth) const;   // "AS IS" at the learned spot, else where it sits
+
+    // MASTER: LEARN ALL
+    void  learnAll();
+    void  stopLearnAll();                            // finish with the tracks that are done
+    bool  isLearningAll() const { return ! learnAllIds.empty(); }
+    struct AllStatus { int total = 0, done = 0; float progress = 0; };
+    AllStatus learnAllStatus() const;
+    void  finishLearnAll();
+
     static constexpr int numColours = 8;
 
 private:
@@ -74,6 +101,17 @@ private:
     juce::String name { "TRACK" };
     int colour = 0;
     float levelSmooth = 0;
+    adp::Learner learner;
+    bool learned = false, learnPending = false;
+    float learnedDepth = adp::asIsDepth, learnedPan = 0;
+    adp::Heard heard;
+    std::atomic<bool> learnedAudio { false };   // audio thread: bit-exact at the learned spot
+    std::atomic<float> learnedDepthAudio { adp::asIsDepth };
+    juce::AudioBuffer<float> dryCopy;            // sized in prepareToPlay
+    int learnRoundNow = 0;
+    std::vector<int> learnAllIds;
+    int learnAllRound = 0;
+    void publishLearn();
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AutoDepthAudioProcessor)
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>> (true); // message thread only
 };

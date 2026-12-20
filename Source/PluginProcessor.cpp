@@ -31,7 +31,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoDepthAudioProcessor::cre
     using namespace juce;
     AudioProcessorValueTreeState::ParameterLayout l;
     l.add (std::make_unique<AudioParameterFloat> (ParameterID { "depth", 1 }, "Depth",
-        NormalisableRange<float> (0.0f, 100.0f, 0.01f), adp::asIsDepth,
+        NormalisableRange<float> (0.0f, 100.0f, 0.0f), adp::asIsDepth,   // continuous: LEARN can put the ball exactly on the spot
         AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int) { return String (v, 1); })));
     l.add (std::make_unique<AudioParameterFloat> (ParameterID { "pan", 1 }, "Pan",
         NormalisableRange<float> (-100.0f, 100.0f, 0.01f), 0.0f,
@@ -55,8 +55,11 @@ bool AutoDepthAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts
 
 void AutoDepthAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
-    engine.setTarget (pDepth->load(), pPan->load() / 100.0f, pKeep->load() > 0.5f, pWide->load() > 0.5f);
+    engine.setTarget (adp::effectiveDepth (pDepth->load(), learnedAudio.load(), learnedDepthAudio.load()),
+                      pPan->load() / 100.0f, pKeep->load() > 0.5f, pWide->load() > 0.5f);
     engine.prepare (sampleRate, samplesPerBlock);
+    learner.prepare (sampleRate);
+    dryCopy.setSize (2, juce::jmax (32, samplesPerBlock), false, true, false);
 }
 
 void AutoDepthAudioProcessor::reset() { engine.reset(); }
@@ -73,10 +76,22 @@ void AutoDepthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
     entry->pan.store (pan);
     entry->wide.store (pWide->load() > 0.5f);
 
+    // LEARN listens to the track before anything is done to it (read only)
+    learner.feed (buffer.getReadPointer (0), outCh > 1 ? buffer.getReadPointer (1) : nullptr, n);
+
     if (! masterAudio.load())
     {
-        engine.setTarget (depth, pan, pKeep->load() > 0.5f, pWide->load() > 0.5f);
+        const bool isLearned = learnedAudio.load();
+        float eff = adp::effectiveDepth (depth, isLearned, learnedDepthAudio.load());
+        if (isLearned && std::abs (eff - adp::asIsDepth) < 0.05f) eff = adp::asIsDepth;   // the learned spot is exactly AS IS
+        const float panNow = isLearned && std::abs (pan) < 1.0e-5f ? 0.0f : pan;      // (the pan parameter can read -2e-8 at centre)
+        engine.setTarget (eff, panNow, pKeep->load() > 0.5f, pWide->load() > 0.5f);
+        const bool keepDry = isLearned && n <= dryCopy.getNumSamples();
+        if (keepDry)
+            for (int c = 0; c < juce::jmin (2, outCh); ++c) dryCopy.copyFrom (c, 0, buffer, c, 0, n);
         engine.process (buffer.getWritePointer (0), outCh > 1 ? buffer.getWritePointer (1) : nullptr, n);
+        if (keepDry && engine.settledAsIs())   // at the learned spot: exactly the input
+            for (int c = 0; c < juce::jmin (2, outCh); ++c) buffer.copyFrom (c, 0, dryCopy, c, 0, n);
     }
 
     // live level for the room (dot size)
@@ -99,6 +114,114 @@ void AutoDepthAudioProcessor::timerCallback()
     entry->pan.store (pPan->load() / 100.0f);
     entry->wide.store (pWide->load() > 0.5f);
     entry->level.store (entry->level.load() * 0.9f);
+
+    if (learnPending && learner.isDone())
+    {
+        learnPending = false;
+        const float effBefore = effectiveDepth();
+        heard = learner.result();
+        learned = true;
+        learnedDepth = juce::jlimit (1.0f, 99.0f, heard.depth);
+        learnedPan = getPan();
+        learnedDepthAudio.store (learnedDepth);
+        learnedAudio.store (true);
+        // the sound doesn't change: the ball moves to where it sits (plus any move you had already made)
+        setDepthPan (adp::roomDepthFor (effBefore, true, learnedDepth), getPan(), -1);
+        entry->learnedRound.store (learnRoundNow);
+    }
+    publishLearn();
+    if (master && ! learnAllIds.empty())
+    {
+        const auto st = learnAllStatus();
+        if (st.total > 0 && st.done == st.total) finishLearnAll();
+    }
+}
+
+void AutoDepthAudioProcessor::publishLearn()
+{
+    entry->learning.store (learner.isLearning());
+    entry->learnProgress.store (learner.getProgress());
+    entry->learned.store (learned);
+    entry->heardDepth.store (heard.depth);
+    entry->learnedDepth.store (learnedDepth);
+    entry->learnedPan.store (learnedPan);
+    entry->levelDb.store (heard.levelDb);
+}
+
+void AutoDepthAudioProcessor::startLearn (int round)
+{
+    if (master) return;
+    learnRoundNow = round;
+    entry->learnRound.store (round);
+    learnPending = true;
+    learner.start();
+    publishLearn();
+}
+
+void AutoDepthAudioProcessor::stopLearn()
+{
+    learner.cancel();
+    learnPending = false;
+    publishLearn();
+}
+
+void AutoDepthAudioProcessor::applyLearned (float depth)
+{
+    if (! learned) return;
+    const float effBefore = effectiveDepth();
+    learnedDepth = juce::jlimit (1.0f, 99.0f, depth);
+    learnedDepthAudio.store (learnedDepth);
+    setDepthPan (adp::roomDepthFor (effBefore, true, learnedDepth), getPan(), -1);
+    publishLearn();
+}
+
+juce::String AutoDepthAudioProcessor::zoneFor (float d) const
+{
+    if (! learned) return adp::zoneName (d);
+    if (std::abs (d - learnedDepth) < 3.0f) return "AS IS";
+    return adp::sitsZone (d);
+}
+
+void AutoDepthAudioProcessor::learnAll()
+{
+    if (! master) return;
+    learnAllRound = (int) (juce::Time::getMillisecondCounter() & 0x3fffffff) | 1;
+    learnAllIds = adp::Registry::get().learnAll (learnAllRound);
+}
+
+AutoDepthAudioProcessor::AllStatus AutoDepthAudioProcessor::learnAllStatus() const
+{
+    AllStatus st;
+    if (learnAllIds.empty()) return st;
+    for (auto& e : adp::Registry::get().snapshot())
+        if (std::find (learnAllIds.begin(), learnAllIds.end(), e.id) != learnAllIds.end())
+        {
+            ++st.total;
+            const bool done = e.learnedRound == learnAllRound;
+            if (done) ++st.done;
+            st.progress += done ? 1.0f : e.progress;
+        }
+    if (st.total > 0) st.progress /= (float) st.total;
+    return st;
+}
+
+void AutoDepthAudioProcessor::stopLearnAll()
+{
+    if (learnAllIds.empty()) return;
+    finishLearnAll();
+}
+
+void AutoDepthAudioProcessor::finishLearnAll()
+{
+    auto& reg = adp::Registry::get();
+    std::vector<adp::LearnedTrack> done;
+    for (auto& e : reg.snapshot())
+        if (std::find (learnAllIds.begin(), learnAllIds.end(), e.id) != learnAllIds.end() && e.learnedRound == learnAllRound)
+            done.push_back ({ e.id, e.name, e.heardDepth, e.levelDb });
+    reg.stopLearning (learnAllIds);   // the ones still listening (silent tracks) stop
+    const auto rel = adp::rankTogether (done);
+    for (size_t i = 0; i < done.size(); ++i) reg.applyLearned (done[i].id, rel[i]);
+    learnAllIds.clear();
 }
 
 void AutoDepthAudioProcessor::setDepthPan (float depth, float pan, int stage)
@@ -175,6 +298,20 @@ void AutoDepthAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
     state.setProperty ("name", name, nullptr);
     state.setProperty ("nameUser", nameFromUser, nullptr);
     state.setProperty ("colour", colour, nullptr);
+    if (learned)
+    {
+        state.setProperty ("learned", true, nullptr);
+        state.setProperty ("learnedDepth", learnedDepth, nullptr);
+        state.setProperty ("learnedPan", learnedPan, nullptr);
+        state.setProperty ("heardAir", heard.airDb, nullptr);
+        state.setProperty ("heardPresence", heard.presenceDb, nullptr);
+        state.setProperty ("heardCrest", heard.crestDb, nullptr);
+        state.setProperty ("heardRise", heard.riseMs, nullptr);
+        state.setProperty ("heardGap", heard.gapDb, nullptr);
+        state.setProperty ("heardWidth", heard.widthDb, nullptr);
+        state.setProperty ("heardLevel", heard.levelDb, nullptr);
+        state.setProperty ("heardDepth", heard.depth, nullptr);
+    }
     if (auto xml = state.createXml()) copyXmlToBinary (*xml, destData);
 }
 
@@ -192,6 +329,26 @@ void AutoDepthAudioProcessor::setStateInformation (const void* data, int sizeInB
             nameFromUser = (bool) t.getProperty ("nameUser", false);
             adp::Registry::get().setName (entry->id, name);
             setColour ((int) t.getProperty ("colour", colour));
+            learned = (bool) t.getProperty ("learned", false);   // songs from before LEARN: not learned (old AS IS)
+            heard = {};
+            learnedDepth = adp::asIsDepth; learnedPan = 0;
+            if (learned)
+            {
+                learnedDepth = (float) t.getProperty ("learnedDepth", adp::asIsDepth);
+                learnedPan = (float) t.getProperty ("learnedPan", 0.0f);
+                heard.airDb = (float) t.getProperty ("heardAir", 0.0f);
+                heard.presenceDb = (float) t.getProperty ("heardPresence", 0.0f);
+                heard.crestDb = (float) t.getProperty ("heardCrest", 0.0f);
+                heard.riseMs = (float) t.getProperty ("heardRise", -1.0f);
+                heard.gapDb = (float) t.getProperty ("heardGap", 0.0f);
+                heard.widthDb = (float) t.getProperty ("heardWidth", -100.0f);
+                heard.levelDb = (float) t.getProperty ("heardLevel", -100.0f);
+                adp::scoreHeard (heard);
+                heard.depth = (float) t.getProperty ("heardDepth", heard.depth);
+            }
+            learnedDepthAudio.store (learnedDepth);
+            learnedAudio.store (learned);
+            publishLearn();
             entry->depth.store (pDepth->load());
             entry->pan.store (pPan->load() / 100.0f);
         }

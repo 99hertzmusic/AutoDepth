@@ -2,6 +2,7 @@
 #define HZ_ACCENT 0xff8fd3ff   // AutoDepth: cool room blue
 #include "PluginEditor.h"
 #include "UI/Look.h"
+#include "Ranking.h"
 #include <algorithm>
 
 using namespace hzui;
@@ -81,18 +82,31 @@ void RoomDisplay::tick()
         const bool dragged = (e.id == draggingId) || (draggingOwn && e.id == proc.getId());
         if (it == shown.end())
         {
-            Shown s; s.pan = e.pan; s.depth = e.depth; s.level = e.level; s.wide = e.wide ? 1.0f : 0.0f;
+            Shown s; s.pan = e.pan; s.depth = e.depth; s.level = e.level; s.wide = e.wide ? 1.0f : 0.0f; s.learnedDepth = e.learnedDepth;
             it = shown.emplace (e.id, s).first;
         }
         auto& s = it->second;
-        if (dragged) { s.pan = e.pan; s.depth = e.depth; }
-        else { s.pan += 0.3f * (e.pan - s.pan); s.depth += 0.3f * (e.depth - s.depth); }
+        const bool before = showBefore && proc.isMaster() && e.learned;
+        const float tp = before ? e.learnedPan : e.pan, td = before ? e.learnedDepth : e.depth;
+        if (dragged) { s.pan = tp; s.depth = td; }
+        else { s.pan += 0.3f * (tp - s.pan); s.depth += 0.3f * (td - s.depth); }
+        s.learning = e.learning; s.learned = e.learned; s.progress += 0.4f * (e.progress - s.progress);
+        if (! e.learning) s.progress = e.progress;
+        s.learnedDepth += 0.3f * (e.learnedDepth - s.learnedDepth); s.learnedPan = e.learnedPan;
         s.level += 0.35f * (e.level - s.level);
         s.wide += 0.3f * ((e.wide ? 1.0f : 0.0f) - s.wide);
         s.name = e.name; s.colour = e.colour; s.alive = true;
     }
     for (auto it = shown.begin(); it != shown.end();)
         it = it->second.alive ? std::next (it) : shown.erase (it);
+    if (proc.isMaster() && ! proc.isLearningAll())   // only tracks we've heard (an unlearned one just sits at its default)
+    {
+        std::vector<std::pair<juce::String, float>> at;
+        for (const auto& e : snap)
+            if (! e.master && e.learned) at.push_back ({ e.name, showBefore ? e.learnedDepth : e.depth });
+        bunching = adp::bunchWarning (at);
+    }
+    else bunching = {};
     repaint();
 }
 
@@ -110,6 +124,7 @@ void RoomDisplay::paint (juce::Graphics& g)
     std::vector<Label> labels;
     for (auto& [id, s] : order)
         labels.push_back (paintSound (g, *s, ! master && id == mine, ! master && id != mine, master && id == selectedId));
+    if (! master) paintYouAreHere (g, labels);
     paintLabels (g, labels);   // names on top of every dot, nudged so they never sit on each other
 
     // readouts along the top of the screen
@@ -119,19 +134,68 @@ void RoomDisplay::paint (juce::Graphics& g)
     {
         int n = 0;
         for (auto& [id, s] : shown) { juce::ignoreUnused (id, s); ++n; }
-        glowText (g, "MASTER" + dot + juce::String (n) + (n == 1 ? " TRACK" : " TRACKS"), top, juce::Justification::centredLeft, Pal::accent);
+        juce::String left = "MASTER" + dot + juce::String (n) + (n == 1 ? " TRACK" : " TRACKS");
+        if (proc.isLearningAll())
+        {
+            const auto st = proc.learnAllStatus();
+            left << dot << "LEARNING " << (int) std::round (st.progress * 100.0f) << "%" << dot << st.done << " OF " << st.total << " DONE";
+        }
+        else left << dot << (showBefore ? "BEFORE" : "NOW");
+        glowText (g, left, top, juce::Justification::centredLeft, Pal::accent);
         glowText (g, "AUDIO UNTOUCHED", top, juce::Justification::centredRight, Pal::accent.withAlpha (0.6f));
+        if (bunching.isNotEmpty())
+        {
+            auto warn = top.translated (0.0f, 20.0f);
+            const juce::Colour amber (0xffffb547);
+            g.setFont (Fonts::led (12.0f, 0.1f));
+            glowText (g, bunching, warn, juce::Justification::centred, amber);
+        }
     }
     else
     {
-        const auto c = adp::cuesFor (proc.getDepth(), proc.getKeepLevel(), proc.getWide() ? 1.0f : 0.0f);
+        const auto c = adp::cuesFor (proc.effectiveDepth(), proc.getKeepLevel(), proc.getWide() ? 1.0f : 0.0f);
         const juce::String line = "AIR " + signedDb (c.shelfDb + c.airDb) + dot + "PRESENCE " + signedDb (c.presenceDb) + dot
                                 + "ATTACK " + juce::String ((int) std::round (c.attack * 100.0f)) + "%" + dot
                                 + "ROOM " + juce::String ((int) std::round (c.roomWet / 0.9f * 100.0f)) + "%" + dot
-                                + "WIDTH " + juce::String ((int) std::round (c.width * 100.0f)) + "%" + (proc.getWide() ? juce::String (" WIDE") : juce::String()) + dot
+                                + (c.wide > 0.0f && c.back > 0.0f
+                                       ? "MID " + signedDb (c.midDb) + dot + "SIDES " + signedDb (c.sideDb)
+                                       : "WIDTH " + juce::String ((int) std::round (c.width * 100.0f)) + "%" + (proc.getWide() ? juce::String (" WIDE") : juce::String())) + dot
                                 + "LEVEL " + signedDb (c.levelDb);
         glowText (g, line, top, juce::Justification::centred, Pal::accent.withAlpha (0.85f));
+        auto line2 = top.translated (0.0f, 20.0f);
+        if (proc.isLearning())
+            glowText (g, "LEARNING " + juce::String ((int) std::round (proc.getLearnProgress() * 100.0f)) + "%" + dot + "LISTENING" + dot + "AUDIO UNTOUCHED",
+                      line2, juce::Justification::centred, juce::Colour (0xffffb547));
+        else if (proc.hasLearned())
+        {
+            const auto& h = proc.getHeard();
+            glowText (g, "SITS: " + adp::sitsZone (h.depth) + dot + adp::heardWords (h), line2, juce::Justification::centred, Pal::silk.withAlpha (0.9f));
+        }
     }
+}
+
+// TRACK view after LEARN: a ghost where the track already sat (moving the ball back here = untouched)
+void RoomDisplay::paintYouAreHere (juce::Graphics& g, std::vector<Label>& labels)
+{
+    auto it = shown.find (proc.getId());
+    if (it == shown.end() || ! it->second.learned) return;
+    const auto& s = it->second;
+    const auto p = toScreen (s.learnedPan, s.learnedDepth);
+    const float R = 24.0f * scaleAt (s.learnedDepth);
+    const float far = std::abs (s.depth - s.learnedDepth) + std::abs (s.pan - s.learnedPan) * 40.0f;
+    const float a = juce::jlimit (0.35f, 1.0f, far / 6.0f);   // fades in as the ball moves away from it
+    juce::Path ring; ring.addEllipse (p.x - R * 0.8f, p.y - R * 0.8f, R * 1.6f, R * 1.6f);
+    juce::Path dashed;
+    const float dashes[] = { 4.0f, 3.5f };
+    juce::PathStrokeType (1.6f).createDashedStroke (dashed, ring, dashes, 2);
+    g.setColour (Pal::silk.withAlpha (0.75f * a));
+    g.fillPath (dashed);
+    g.setColour (Pal::silk.withAlpha (0.10f * a));
+    g.fillEllipse (p.x - R * 0.8f, p.y - R * 0.8f, R * 1.6f, R * 1.6f);
+    Label l;   // placed with the names so it never sits on them
+    l.text = "YOU ARE HERE"; l.at = p; l.r = R * 0.8f; l.fs = 11.0f;
+    l.colour = Pal::silk.withAlpha (0.8f * a); l.priority = 1;
+    labels.push_back (l);
 }
 
 void RoomDisplay::paintRoom (juce::Graphics& g, juce::Rectangle<float> area)
@@ -175,7 +239,8 @@ void RoomDisplay::paintRoom (juce::Graphics& g, juce::Rectangle<float> area)
     }
     // AS IS: where the sound sits untouched
     {
-        const auto a = geo.at (-1.0f / 0.9f, adp::asIsDepth), b = geo.at (1.0f / 0.9f, adp::asIsDepth);
+        const float asIs = (! proc.isMaster() && proc.hasLearned()) ? proc.getLearnedDepth() : adp::asIsDepth;
+        const auto a = geo.at (-1.0f / 0.9f, asIs), b = geo.at (1.0f / 0.9f, asIs);
         juce::Path p; p.startNewSubPath (a); p.lineTo (b);
         juce::Path dashed;
         const float dashes[] = { 6.0f, 5.0f };
@@ -247,6 +312,17 @@ RoomDisplay::Label RoomDisplay::paintSound (juce::Graphics& g, const Shown& s, b
         g.setColour (Pal::silk.withAlpha (0.85f));
         g.drawEllipse (p.x - R * 0.85f, p.y - R * 0.85f, R * 1.7f, R * 1.7f, 1.5f);
     }
+    // LEARN: a ring fills up while it listens
+    if (s.learning)
+    {
+        const float rr = R * 1.15f + 6.0f;
+        g.setColour (juce::Colour (0xffffb547).withAlpha (0.22f));
+        g.drawEllipse (p.x - rr, p.y - rr, rr * 2, rr * 2, 3.5f);
+        juce::Path arc;
+        arc.addCentredArc (p.x, p.y, rr, rr, 0.0f, 0.0f, juce::MathConstants<float>::twoPi * juce::jlimit (0.0f, 1.0f, s.progress), true);
+        g.setColour (juce::Colour (0xffffb547));
+        g.strokePath (arc, juce::PathStrokeType (3.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
     // name: placed later by paintLabels
     Label l;
     l.text = s.name; l.at = p; l.r = R;
@@ -307,7 +383,8 @@ void RoomDisplay::mouseDown (const juce::MouseEvent& e)
         tick();
         return;
     }
-    // MASTER: grab the nearest sound
+    // MASTER: grab the nearest sound (BEFORE shows where they were: look only)
+    if (showBefore) return;
     int best = -1; float bestD = 46.0f;
     for (auto& [id, s] : shown)
     {
@@ -367,8 +444,10 @@ AutoDepthAudioProcessorEditor::AutoDepthAudioProcessorEditor (AutoDepthAudioProc
     laf = std::make_unique<HardwareLookAndFeel>();
     setLookAndFeel (laf.get());
     addAndMakeVisible (room);
-    for (auto* b : { &trackKey, &masterKey, &closerKey, &furtherKey, &keepKey, &wideKey, &renameKey, &centreKey })
+    for (auto* b : { &trackKey, &masterKey, &closerKey, &furtherKey, &keepKey, &wideKey, &renameKey, &centreKey, &learnKey, &beforeKey, &nowKey })
         addAndMakeVisible (b);
+    for (auto* b : { &trackKey, &masterKey, &closerKey, &furtherKey, &keepKey, &wideKey, &renameKey, &centreKey, &learnKey, &beforeKey, &nowKey })
+        b->setName (b->getButtonText());
     for (int i = 0; i < (int) swatches.size(); ++i)
     {
         auto& s = swatches[(size_t) i];
@@ -392,12 +471,24 @@ AutoDepthAudioProcessorEditor::AutoDepthAudioProcessorEditor (AutoDepthAudioProc
     keepKey.onClick    = [this] { proc.setKeepLevel (! proc.getKeepLevel()); refreshKeys(); };
     wideKey.onClick    = [this] { proc.setWide (! proc.getWide()); refreshKeys(); };
     renameKey.onClick  = [this] { startRename(); };
+    learnKey.onClick   = [this]
+    {
+        if (proc.isMaster()) { if (proc.isLearningAll()) proc.stopLearnAll(); else { room.showBefore = false; proc.learnAll(); } }
+        else if (proc.isLearning()) proc.stopLearn();
+        else proc.startLearn();
+        refreshKeys();
+    };
+    beforeKey.onClick  = [this] { room.showBefore = true; refreshKeys(); };
+    nowKey.onClick     = [this] { room.showBefore = false; refreshKeys(); };
     room.onSelectionChanged = [this] { refreshKeys(); };
 
     trackKey.setTooltip ("This track: drag its sound forward, back, left or right.");
     masterKey.setTooltip ("Put this one on your master: see every AutoDepth in one room and move them from here.");
     keepKey.setTooltip ("Moving back keeps the same loudness instead of getting quieter.");
-    wideKey.setTooltip ("Moving back keeps the sound wide: it sits at the back but spreads across the room.");
+    wideKey.setTooltip ("Moving back keeps the sound wide: it sits at the back but spreads across the room (mids dip, sides lift).");
+    learnKey.setTooltip ("Play the track: AutoDepth listens and shows where it already sits. The audio isn't changed.");
+    beforeKey.setTooltip ("Where every track sat when you pressed LEARN ALL.");
+    nowKey.setTooltip ("Where every track sits now.");
 
     styleBox (nameBox, "TRACK NAME");
     nameBox.setFont (Fonts::silkBold (24.0f, 0.1f));
@@ -439,13 +530,18 @@ void AutoDepthAudioProcessorEditor::refreshKeys()
     wideKey.setToggleState (proc.getWide(), juce::dontSendNotification);
     wideKey.setVisible (! m);
     renameKey.setVisible (! m);
-    for (int i = 0; i < (int) swatches.size(); ++i)
+    beforeKey.setVisible (m); nowKey.setVisible (m);
+    beforeKey.setToggleState (room.showBefore, juce::dontSendNotification);
+    nowKey.setToggleState (! room.showBefore, juce::dontSendNotification);
+    const bool busy = m ? proc.isLearningAll() : proc.isLearning();
+    learnKey.setButtonText (busy ? "STOP" : (m ? "LEARN ALL" : (proc.hasLearned() ? "LEARN AGAIN" : "LEARN")));
+    learnKey.setToggleState (busy, juce::dontSendNotification);    for (int i = 0; i < (int) swatches.size(); ++i)
     {
         swatches[(size_t) i].current = i == proc.getColour();
         swatches[(size_t) i].setVisible (! m);
         swatches[(size_t) i].repaint();
     }
-    const bool canStep = ! m || room.selectedId >= 0;
+    const bool canStep = ! m || (room.selectedId >= 0 && ! room.showBefore);
     closerKey.setEnabled (canStep); furtherKey.setEnabled (canStep); centreKey.setEnabled (canStep);
     if (m && nameBox.isVisible()) finishRename (false);
     repaint();
@@ -475,6 +571,8 @@ void AutoDepthAudioProcessorEditor::timerCallback()
     repaint (nameArea);
     if (keepKey.getToggleState() != proc.getKeepLevel() || wideKey.getToggleState() != proc.getWide()) refreshKeys();
     if (trackKey.getToggleState() == proc.isMaster()) refreshKeys();
+    const bool busy = proc.isMaster() ? proc.isLearningAll() : proc.isLearning();
+    if (learnKey.getToggleState() != busy || (! proc.isMaster() && ! busy && proc.hasLearned() && learnKey.getButtonText() != "LEARN AGAIN")) refreshKeys();
 }
 
 void AutoDepthAudioProcessorEditor::resized()
@@ -486,12 +584,15 @@ void AutoDepthAudioProcessorEditor::resized()
     masterKey.setBounds (W - padX - 114, 34, 114, 52);
 
     const int y = 562, h = 64;
-    ledArea = { padX, y, 380, h };
-    closerKey.setBounds (430, y, 116, h);
-    furtherKey.setBounds (554, y, 116, h);
-    centreKey.setBounds (678, y, 104, h);
+    ledArea = { padX, y, 294, h };
+    learnKey.setBounds (342, y, 112, h);
+    closerKey.setBounds (462, y, 104, h);
+    furtherKey.setBounds (574, y, 104, h);
+    centreKey.setBounds (686, y, 96, h);
     wideKey.setBounds (790, y, 96, h);
     keepKey.setBounds (894, y, W - padX - 894, h);
+    beforeKey.setBounds (790, y, 96, h);
+    nowKey.setBounds (894, y, W - padX - 894, h);
     swatchArea = { padX + 78, 642, 8 * 34, 30 };
     for (int i = 0; i < (int) swatches.size(); ++i)
         swatches[(size_t) i].setBounds (swatchArea.getX() + i * 34, swatchArea.getY(), 30, 30);
@@ -525,13 +626,17 @@ void AutoDepthAudioProcessorEditor::paint (juce::Graphics& g)
         juce::String sel = "NONE", selZone = "";
         for (auto& e : adp::Registry::get().snapshot())
             if (e.id == room.selectedId) { sel = e.name; selZone = adp::zoneName (e.depth) + dot + panText (e.pan); }
-        paintLed (g, ledArea.toFloat(), "SELECTED", sel, "WHERE", selZone, false, 170.0f);
+        paintLed (g, ledArea.toFloat(), "SELECTED", sel, "WHERE", selZone, false, 130.0f);
     }
     else
     {
         const float d = proc.getDepth();
-        paintLed (g, ledArea.toFloat(), "DEPTH", adp::zoneName (d) + dot + juce::String ((int) std::round (d)),
-                  "PAN", panText (proc.getPan()), false, 90.0f);
+        if (proc.isLearning())
+            paintLed (g, ledArea.toFloat(), "LEARNING", juce::String ((int) std::round (proc.getLearnProgress() * 100.0f)) + "%",
+                      "AUDIO", "UNTOUCHED", false, 120.0f);
+        else
+            paintLed (g, ledArea.toFloat(), "DEPTH", proc.zoneFor (d) + dot + juce::String ((int) std::round (d)),
+                      "PAN", panText (proc.getPan()), false, 76.0f);
         g.setFont (Fonts::silkSemi (13.0f, 0.2f));
         g.setColour (Pal::silkMid);
         g.drawText ("COLOUR", padX, swatchArea.getY(), 76, swatchArea.getHeight(), juce::Justification::centredLeft);
