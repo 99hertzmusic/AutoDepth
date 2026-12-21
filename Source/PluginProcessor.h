@@ -6,6 +6,13 @@
 #include "Registry.h"
 #include "Learner.h"
 #include "Ranking.h"
+#include "Licence/Licence.h"
+
+namespace adp
+{
+inline constexpr const char* licenceProduct = "autodepth";
+inline constexpr const char* buyUrl = "https://99hertz.com/autodepth?utm_source=plugin&utm_medium=autodepth&utm_campaign=upgrade";
+}
 
 // AutoDepth: put a track in front of or behind the others.
 //  TRACK (default): drag the sound in the room. DEPTH moves every distance cue at once (see DepthEngine.h).
@@ -86,6 +93,14 @@ public:
     void  finishLearnAll();
 
     static constexpr int numColours = 8;
+
+    // ── Licence ── free: TRACK (every track's own room). Upgrade (or 7-day trial): MASTER, the room that moves every track.
+    hz::Licence licence { adp::licenceProduct };
+    hz::LicenceInfo licenceInfo;                 // message thread
+    std::atomic<bool> upgraded { false };
+    std::atomic<int> licenceVersion { 0 };
+    void setLicenceInfo (const hz::LicenceInfo& i) { licenceInfo = i; upgraded.store (i.unlocked()); ++licenceVersion; }
+    std::unique_ptr<hz::LicenceWatcher> licenceWatcher;
 
 private:
     void timerCallback() override;

@@ -385,6 +385,7 @@ void RoomDisplay::mouseDown (const juce::MouseEvent& e)
     }
     // MASTER: grab the nearest sound (BEFORE shows where they were: look only)
     if (showBefore) return;
+    if (masterLocked && masterLocked()) { if (onLockedClick) onLockedClick(); return; }
     int best = -1; float bestD = 46.0f;
     for (auto& [id, s] : shown)
     {
@@ -438,8 +439,23 @@ void SwatchButton::paintButton (juce::Graphics& g, bool over, bool)
 }
 
 // ── Editor ───────────────────────────────────────────────────────────────────
+static LicenceHost hostFor (AutoDepthAudioProcessor& p)
+{
+    LicenceHost h;
+    h.licence = &p.licence;
+    h.info = [&p] { return p.licenceInfo; };
+    h.setInfo = [&p] (const hz::LicenceInfo& i) { p.setLicenceInfo (i); };
+    h.title = "AUTODEPTH";
+    h.features = { "MASTER: every track in one room, on your master bus",
+                   "Move any track from there: its own AutoDepth follows",
+                   "LEARN ALL + BEFORE/NOW: see what was bunched up",
+                   "Every future upgrade feature" };
+    h.buyUrl = adp::buyUrl;
+    return h;
+}
+
 AutoDepthAudioProcessorEditor::AutoDepthAudioProcessorEditor (AutoDepthAudioProcessor& p)
-    : AudioProcessorEditor (&p), proc (p), room (p)
+    : AudioProcessorEditor (&p), proc (p), room (p), proPanel (hostFor (p))
 {
     laf = std::make_unique<HardwareLookAndFeel>();
     setLookAndFeel (laf.get());
@@ -456,13 +472,18 @@ AutoDepthAudioProcessorEditor::AutoDepthAudioProcessorEditor (AutoDepthAudioProc
         addAndMakeVisible (s);
     }
     trackKey.onClick   = [this] { proc.setMaster (false); refreshKeys(); };
-    masterKey.onClick  = [this] { proc.setMaster (true); refreshKeys(); };
+    masterKey.onClick  = [this]
+    {
+        if (masterLocked()) { refreshKeys(); openPro ("THE MASTER ROOM IS PART OF THE UPGRADE"); return; }
+        proc.setMaster (true); refreshKeys();
+    };
     closerKey.onClick  = [this] { step (-6.0f); };
     furtherKey.onClick = [this] { step (6.0f); };
     centreKey.onClick  = [this]
     {
         if (proc.isMaster())
         {
+            if (masterLocked()) { openPro ("MOVING TRACKS FROM THE MASTER IS PART OF THE UPGRADE"); return; }
             for (auto& e : adp::Registry::get().snapshot())
                 if (e.id == room.selectedId) adp::Registry::get().move (e.id, e.depth, 0.0f, -1);
         }
@@ -473,6 +494,7 @@ AutoDepthAudioProcessorEditor::AutoDepthAudioProcessorEditor (AutoDepthAudioProc
     renameKey.onClick  = [this] { startRename(); };
     learnKey.onClick   = [this]
     {
+        if (proc.isMaster() && masterLocked()) { refreshKeys(); openPro ("LEARN ALL IS PART OF THE UPGRADE"); return; }
         if (proc.isMaster()) { if (proc.isLearningAll()) proc.stopLearnAll(); else { room.showBefore = false; proc.learnAll(); } }
         else if (proc.isLearning()) proc.stopLearn();
         else proc.startLearn();
@@ -481,6 +503,15 @@ AutoDepthAudioProcessorEditor::AutoDepthAudioProcessorEditor (AutoDepthAudioProc
     beforeKey.onClick  = [this] { room.showBefore = true; refreshKeys(); };
     nowKey.onClick     = [this] { room.showBefore = false; refreshKeys(); };
     room.onSelectionChanged = [this] { refreshKeys(); };
+    room.masterLocked = [this] { return masterLocked(); };
+    room.onLockedClick = [this] { openPro ("MOVING TRACKS FROM THE MASTER IS PART OF THE UPGRADE"); };
+
+    licenceButton.getProperties().set ("pill", true);
+    licenceButton.onClick = [this] { openPro ({}); };
+    licenceButton.setTooltip ("Free: every track's own room (drag, LEARN, WIDE, KEEP LEVEL). The upgrade adds the MASTER room that shows and moves every track.");
+    addAndMakeVisible (licenceButton);
+    proPanel.onLicenceChanged = [this] { refreshKeys(); };
+    addChildComponent (proPanel);
 
     trackKey.setTooltip ("This track: drag its sound forward, back, left or right.");
     masterKey.setTooltip ("Put this one on your master: see every AutoDepth in one room and move them from here.");
@@ -513,6 +544,7 @@ void AutoDepthAudioProcessorEditor::step (float delta)
 {
     if (proc.isMaster())
     {
+        if (masterLocked()) { openPro ("MOVING TRACKS FROM THE MASTER IS PART OF THE UPGRADE"); return; }
         for (auto& e : adp::Registry::get().snapshot())
             if (e.id == room.selectedId) adp::Registry::get().move (e.id, juce::jlimit (0.0f, 100.0f, e.depth + delta), e.pan, -1);
         return;
@@ -525,6 +557,9 @@ void AutoDepthAudioProcessorEditor::refreshKeys()
     const bool m = proc.isMaster();
     trackKey.setToggleState (! m, juce::dontSendNotification);
     masterKey.setToggleState (m, juce::dontSendNotification);
+    masterKey.getProperties().set ("locked", masterLocked() && ! m);
+    learnKey.getProperties().set ("locked", m && masterLocked());
+    updateLicenceButton();
     keepKey.setToggleState (proc.getKeepLevel(), juce::dontSendNotification);
     keepKey.setVisible (! m);
     wideKey.setToggleState (proc.getWide(), juce::dontSendNotification);
@@ -564,8 +599,29 @@ void AutoDepthAudioProcessorEditor::finishRename (bool keep)
     repaint();
 }
 
+void AutoDepthAudioProcessorEditor::updateLicenceButton()
+{
+    const auto& li = proc.licenceInfo;
+    const auto t = li.buttonText();
+    const bool warnCol = li.kind == hz::LicenceInfo::trialExpired || li.kind == hz::LicenceInfo::needsActivation;
+    if (licenceButton.getButtonText() != t || (bool) licenceButton.getProperties()["warn"] != warnCol || licenceButton.getWidth() == 0)
+    {
+        licenceButton.setButtonText (t);
+        licenceButton.getProperties().set ("warn", warnCol);
+        const int w = (int) std::ceil (textWidth (Fonts::led (11.5f, 0.1f), t)) + 24;
+        licenceButton.setBounds (padX, 88, w, 20);
+        licenceButton.repaint();
+    }
+}
+
 void AutoDepthAudioProcessorEditor::timerCallback()
 {
+    if (const int v = proc.licenceVersion.load(); v != seenLicenceVersion)
+    {
+        seenLicenceVersion = v;
+        proPanel.licenceChanged();
+        refreshKeys();
+    }
     room.tick();
     repaint (ledArea);
     repaint (nameArea);
@@ -577,7 +633,10 @@ void AutoDepthAudioProcessorEditor::timerCallback()
 
 void AutoDepthAudioProcessorEditor::resized()
 {
-    room.setBounds (padX, 104, W - 2 * padX, 440);
+    room.setBounds (padX, 114, W - 2 * padX, 432);
+    proPanel.setBounds (getLocalBounds());
+    licenceButton.setSize (0, 0);
+    updateLicenceButton();
     nameArea = { 300, 32, 330, 56 };
     renameKey.setBounds (nameArea.getRight() + 10, 34, 104, 52);
     trackKey.setBounds (W - padX - 236, 34, 114, 52);

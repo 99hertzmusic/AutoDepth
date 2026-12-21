@@ -28,6 +28,8 @@ public:
     bool showBefore = false;                       // MASTER: BEFORE (where they sat when learned) or NOW
     juce::String bunching;                         // MASTER: "5 TRACKS AT THE SAME DEPTH: ..." (empty if spread out)
     std::function<void()> onSelectionChanged;
+    std::function<bool()> masterLocked;            // MASTER moves are part of the upgrade
+    std::function<void()> onLockedClick;
 
 private:
     struct Shown { float pan = 0, depth = 25, level = 0, wide = 0, progress = 0, learnedDepth = 25, learnedPan = 0, midDb = 0, sideDb = 0;
@@ -62,12 +64,15 @@ public:
     void resized() override;
     void timerCallback() override;
     RoomDisplay& getRoom() { return room; }
+    void openPro (const juce::String& reason) { proPanel.show (reason); }
 
 private:
     void step (float delta);
     void refreshKeys();
     void startRename();
     void finishRename (bool keep);
+    void updateLicenceButton();
+    bool masterLocked() const { return ! proc.upgraded.load(); }
     AutoDepthAudioProcessor& proc;
     std::unique_ptr<hzui::HardwareLookAndFeel> laf;
     juce::TooltipWindow tooltips { this, 600 };
@@ -77,6 +82,9 @@ private:
                      learnKey { "LEARN" }, beforeKey { "BEFORE" }, nowKey { "NOW" };
     std::array<SwatchButton, AutoDepthAudioProcessor::numColours> swatches;
     juce::TextEditor nameBox;
+    juce::TextButton licenceButton;
+    hzui::ProPanel proPanel;
+    int seenLicenceVersion = -1;
     juce::Image background;
     juce::Rectangle<int> ledArea, nameArea, swatchArea;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AutoDepthAudioProcessorEditor)

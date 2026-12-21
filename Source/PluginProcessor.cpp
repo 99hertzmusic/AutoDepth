@@ -17,12 +17,19 @@ AutoDepthAudioProcessor::AutoDepthAudioProcessor()
     entry = adp::Registry::get().signIn (this, colour);
     adp::Registry::get().setName (entry->id, name);
     startTimerHz (15);
+   #if ! AUTODEPTH_TEST
+    setLicenceInfo (licence.check());
+    licenceWatcher = std::make_unique<hz::LicenceWatcher> (licence, licenceInfo, [this] (const hz::LicenceInfo& i) { setLicenceInfo (i); });
+   #else
+    upgraded.store (true);   // the offline tests and demo renders run the full plugin
+   #endif
 }
 
 AutoDepthAudioProcessor::~AutoDepthAudioProcessor()
 {
     alive->store (false);
     stopTimer();
+    licenceWatcher.reset();
     adp::Registry::get().signOut (entry->id);
 }
 

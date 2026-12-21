@@ -1096,6 +1096,24 @@ static void uiTests()
         for (int i = 0; i < 40; ++i) e->getRoom().tick();
         snapshot (*ed, "4 master view - chords dragged forward");
     }
+    // FREE (no licence): MASTER is part of the upgrade. Clicking it opens the upgrade panel and stays on TRACK.
+    {
+        ps[2]->upgraded.store (false);
+        std::unique_ptr<juce::AudioProcessorEditor> ed (ps[2]->createEditor());
+        auto* e = dynamic_cast<AutoDepthAudioProcessorEditor*> (ed.get());
+        for (int i = 0; i < 10; ++i) e->timerCallback();
+        snapshot (*ed, "13 free - track view, MASTER padlocked");
+        juce::Button* mk = nullptr;
+        for (auto* c : ed->getChildren()) if (c->getName() == "MASTER") mk = dynamic_cast<juce::Button*> (c);
+        if (mk != nullptr) mk->triggerClick();
+        pump (50);
+        check (! ps[2]->isMaster(), "free: MASTER click doesn't switch to MASTER");
+        bool panel = false;
+        for (auto* c : ed->getChildren()) if (dynamic_cast<hzui::ProPanel*> (c) != nullptr && c->isVisible()) panel = true;
+        check (panel, "free: MASTER click opens the upgrade panel");
+        snapshot (*ed, "14 free - MASTER opens the upgrade panel");
+        ps[2]->upgraded.store (true);
+    }
     ps.clear();   // the room is empty again for the LEARN screens
     // LEARN: listening, then learned
     {
@@ -1268,6 +1286,97 @@ static void demo()
     std::printf ("   wrote the A/B to %s\n", dir.getFullPathName().toRawUTF8());
 }
 
+
+// ── 13. reel: real stems through AutoDepth, master-room frames in sync (for the launch video) ──────────
+// AUTODEPTH_REEL=<config.json>: {"start":s,"length":s,"fps":30,"frameScale":1,
+//   "tracks":[{"file":..,"name":..,"colour":0-7,"gain":1,"depth":d,"pan":-1..1,"wide":false,"keep":false}],
+//   "keys":[[t,mix],...]}   mix 0 = every track AS IS (depth 25, pan 0), 1 = placed. Linear between keys.
+// Writes reel/mix.wav (the processed mix, same timeline as the frames), reel/dry.wav (all AS IS) and reel/frames/f00000.png.
+static void reel()
+{
+    const auto cfgPath = juce::SystemStats::getEnvironmentVariable ("AUTODEPTH_REEL", {});
+    if (cfgPath.isEmpty()) { std::printf ("\n== reel: set AUTODEPTH_REEL ==\n"); return; }
+    auto cfg = juce::JSON::parse (juce::File (cfgPath));
+    const double start = cfg["start"], length = cfg["length"];
+    const int fps = (int) cfg.getProperty ("fps", 30);
+    const float frameScale = (float) (double) cfg.getProperty ("frameScale", 1.0);
+    auto* tracks = cfg["tracks"].getArray();
+    auto* keys = cfg["keys"].getArray();
+    std::printf ("\n== reel: %d tracks, %.2f s ==\n", tracks->size(), length);
+    juce::AudioFormatManager fm; fm.registerBasicFormats();
+    const int n = (int) std::round (length * SR);
+    struct Tr { std::unique_ptr<APP> p; Buf in, out; float depth, pan; };
+    std::vector<Tr> ts;
+    for (auto& t : *tracks)
+    {
+        std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (juce::File (t["file"].toString())));
+        if (r == nullptr) { std::printf ("   can't read %s\n", t["file"].toString().toRawUTF8()); ++failures; return; }
+        Tr tr;
+        tr.in.setSize (2, n); tr.in.clear();
+        r->read (&tr.in, 0, n, (juce::int64) std::round (start * r->sampleRate), true, true);
+        tr.in.applyGain ((float) (double) t.getProperty ("gain", 1.0));
+        tr.out.makeCopyOf (tr.in);
+        tr.depth = (float) (double) t["depth"]; tr.pan = (float) (double) t.getProperty ("pan", 0.0);
+        tr.p = makeProc (adp::asIsDepth, 0.0f, (bool) t.getProperty ("keep", false));
+        tr.p->setTrackName (t["name"].toString(), true);
+        tr.p->setColour ((int) t.getProperty ("colour", 0));
+        tr.p->setWide ((bool) t.getProperty ("wide", false));
+        ts.push_back (std::move (tr));
+    }
+    auto mixAt = [keys] (double t)
+    {
+        if (keys == nullptr || keys->isEmpty()) return 1.0;
+        double pt = (*keys)[0][0], pm = (*keys)[0][1];
+        if (t <= pt) return pm;
+        for (auto& k : *keys)
+        {
+            const double kt = k[0], km = k[1];
+            if (t <= kt) { const double a = (t - pt) / juce::jmax (1.0e-9, kt - pt); const double e = a * a * (3 - 2 * a); return pm + (km - pm) * e; }
+            pt = kt; pm = km;
+        }
+        return pm;
+    };
+    auto m = makeProc (adp::asIsDepth); m->setMaster (true);
+    std::unique_ptr<juce::AudioProcessorEditor> ed (m->createEditor());
+    auto* e = dynamic_cast<AutoDepthAudioProcessorEditor*> (ed.get());
+    e->getRoom().selectedId = ts.front().p->getId();
+    e->resized();
+    auto dir = outDir.getChildFile ("reel"); dir.createDirectory();
+    auto fdir = dir.getChildFile ("frames"); fdir.deleteRecursively(); fdir.createDirectory();
+    const bool frames = (bool) cfg.getProperty ("frames", true);
+    juce::MidiBuffer mid;
+    const int perFrame = (int) std::round (SR / fps);
+    int frame = 0;
+    for (int s0 = 0; s0 < n; s0 += perFrame, ++frame)
+    {
+        const double mix = mixAt (s0 / SR);
+        for (auto& tr : ts)
+            tr.p->setDepthPan ((float) (adp::asIsDepth + (tr.depth - adp::asIsDepth) * mix), (float) (tr.pan * mix), -1);
+        const int end = juce::jmin (n, s0 + perFrame);
+        for (int b0 = s0; b0 < end; b0 += BS)
+        {
+            const int len = juce::jmin (BS, end - b0);
+            for (auto& tr : ts) { Buf v (tr.out.getArrayOfWritePointers(), 2, b0, len); tr.p->processBlock (v, mid); }
+        }
+        pump (1);
+        e->timerCallback();
+        if (frames)
+        {
+            auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, frameScale);
+            auto f = fdir.getChildFile (juce::String::formatted ("f%05d.png", frame));
+            juce::FileOutputStream fo (f);
+            juce::PNGImageFormat().writeImageToStream (img, fo);
+        }
+    }
+    Buf dry (2, n), wet (2, n); dry.clear(); wet.clear();
+    for (auto& tr : ts) for (int c = 0; c < 2; ++c) { dry.addFrom (c, 0, tr.in, c, 0, n); wet.addFrom (c, 0, tr.out, c, 0, n); }
+    writeWav (dir.getChildFile ("dry.wav"), dry);
+    writeWav (dir.getChildFile ("mix.wav"), wet);
+    for (size_t k = 0; k < ts.size(); ++k)
+        writeWav (dir.getChildFile ("track " + juce::String ((int) k) + ".wav"), ts[k].out);
+    std::printf ("   wrote %d frames + mix.wav/dry.wav to %s\n", frame, dir.getFullPathName().toRawUTF8());
+}
+
 int main (int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI init;
@@ -1290,6 +1399,7 @@ int main (int argc, char** argv)
     if (want ("ui"))       uiTests();
     if (want ("cpu"))      cpuTests();
     if (want ("demo"))     demo();
+    if (only == "reel")    reel();
     std::printf ("\n%s: %d failure(s)\n", failures == 0 ? "ALL TESTS PASSED" : "FAILURES", failures);
     return failures == 0 ? 0 : 1;
 }
