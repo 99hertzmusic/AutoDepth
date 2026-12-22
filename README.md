@@ -15,17 +15,19 @@ At 25 (AS IS) the plugin is bit-transparent except for the pan. Let b = how far 
 
 | cue | behind (b) | in front (f) |
 |---|---|---|
-| 4.5 kHz high shelf | -8 dB | +1.5 dB |
-| 11 kHz air shelf | -8.5 dB at the back (curved) | none |
-| 3 kHz presence | -4.5 dB | +2.5 dB |
-| transient attack | softened to 25% | unchanged |
+| 4.5 kHz high shelf | -6.5 dB | +1.5 dB |
+| 11 kHz air shelf | -6.5 dB at the back (curved) | none |
+| 3 kHz presence | -3 dB | +2.5 dB |
+| transient attack | softened to 40% (split 150 Hz Q 0.5 + 300 Hz 1-pole, never boosts) | unchanged |
 | saturation | none | gentle, up to 0.35 |
-| early reflections | gain up to 0.55, pre-delay 22 ms falling to 3 ms | none |
-| room tail send | up to 0.9 (curve b^1.25), bigger, darker and narrower with distance | none |
+| early reflections | gain up to 0.40 (curve b^0.75), first one 22 ms falling to 10 ms, 6 taps spread over ~35-46 ms, mixed polarity | none |
+| room tail send | up to 0.55 (curve b^1.6); fed above 300 Hz (24 dB/oct), 14 ms after the reflections; RT60 about 0.3-1.0 s; darker and narrower with distance | none |
 | width (side above 120 Hz) | narrows to 35% | unchanged |
-| level | -5 dB (KEEP LEVEL: +6.3 dB instead, making up for the lost top and width) | +1 dB (KEEP LEVEL: -1.5 dB) |
+| level | -5 dB (KEEP LEVEL: +1 dB x sqrt(b), matched in LUFS on drums/vocal/synth) | +1 dB (KEEP LEVEL: -1.5 dB) |
 
-Everything below 120 Hz goes straight through, mono-safe and dry. The reflections are fed through a 36 dB/oct high-pass at 160 Hz. Targets glide over about 60 ms (coefficients every 32 samples, gains ramped per sample), so automation doesn't click.
+1.0.1 (far positions): 1.0.0 washed far sounds out: the reflections were squeezed into 3-11 ms at the back (combing the low mids), the tail ran to 2.1 s from a 160 Hz feed, the attack softener boosted 150-300 Hz on every hit, and KEEP LEVEL made far sounds 5-8 LU louder. The front half (0-25) is bit-identical to 1.0.0. `AutoDepthTest <out> far` renders 1.0.0 vs now at every depth line and prints the table.
+
+Everything below 120 Hz goes straight through, mono-safe and dry. The reflections are fed through a 36 dB/oct high-pass at 220 Hz (1.0.0: 160 Hz). Targets glide over about 60 ms (coefficients every 32 samples, gains ramped per sample), so automation doesn't click.
 
 ## Master link (Source/Registry.h)
 
@@ -43,4 +45,4 @@ cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES
 cmake --build build-release -j2
 ```
 
-Tests: `-DAUTODEPTH_BUILD_TEST=ON`, then `AutoDepthTest <outdir> [group]`. Groups: identity cues impulse low clicks mono alloc link state ui cpu demo.
+Tests: `-DAUTODEPTH_BUILD_TEST=ON`, then `AutoDepthTest <outdir> [group]`. Groups: identity cues impulse low clicks mono wide ms learn alloc link state ui cpu demo; `far` (only on request) = 1.0.0 vs now renders + table.

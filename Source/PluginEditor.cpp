@@ -156,7 +156,7 @@ void RoomDisplay::paint (juce::Graphics& g)
         const auto c = adp::cuesFor (proc.effectiveDepth(), proc.getKeepLevel(), proc.getWide() ? 1.0f : 0.0f);
         const juce::String line = "AIR " + signedDb (c.shelfDb + c.airDb) + dot + "PRESENCE " + signedDb (c.presenceDb) + dot
                                 + "ATTACK " + juce::String ((int) std::round (c.attack * 100.0f)) + "%" + dot
-                                + "ROOM " + juce::String ((int) std::round (c.roomWet / 0.9f * 100.0f)) + "%" + dot
+                                + "ROOM " + juce::String ((int) std::round (c.roomWet / adp::roomWetMax * 100.0f)) + "%" + dot
                                 + (c.wide > 0.0f && c.back > 0.0f
                                        ? "MID " + signedDb (c.midDb) + dot + "SIDES " + signedDb (c.sideDb)
                                        : "WIDTH " + juce::String ((int) std::round (c.width * 100.0f)) + "%" + (proc.getWide() ? juce::String (" WIDE") : juce::String())) + dot

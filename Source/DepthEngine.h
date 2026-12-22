@@ -22,6 +22,8 @@
 namespace adp
 {
 static constexpr float asIsDepth = 25.0f;
+static constexpr float erGainMax = 0.40f, roomWetMax = 0.55f;
+static constexpr float keepBackDb = 1.0f;   // KEEP LEVEL make-up at the far back (curve sqrt(b); 1.0.0 used 6.3 dB)
 
 // What a DEPTH value does, in numbers the screen can show (and the engine uses).
 struct Cues
@@ -47,18 +49,24 @@ inline Cues cuesFor (float depth, bool keepLevel, float wide = 0.0f)
     c.back  = juce::jlimit (0.0f, 1.0f, (depth - asIsDepth) / (100.0f - asIsDepth));
     c.front = juce::jlimit (0.0f, 1.0f, (asIsDepth - depth) / asIsDepth);
     const float b = c.back, f = c.front;
-    c.shelfDb    = -8.0f * b + 1.5f * f;
-    c.airDb      = -7.0f * b * b - 1.5f * b;
-    c.presenceDb = -4.5f * b + 2.5f * f;
-    c.attack     = 1.0f - 0.75f * b;
+    // 1.0.1: behind AS IS the top falls less (1.0.0 took ~20 dB off 8-16 kHz at the back, which read as washed out,
+    // not distant) and the presence/attack stay clearer. In front of AS IS nothing changed.
+    c.shelfDb    = -6.5f * b + 1.5f * f;
+    c.airDb      = -5.0f * b * b - 1.5f * b;
+    c.presenceDb = -3.0f * b + 2.5f * f;
+    c.attack     = 1.0f - 0.6f * b;
     c.saturation = 0.35f * f;
-    c.erGain     = 0.55f * std::sqrt (b);
-    c.erPreMs    = 22.0f - 19.0f * b;                 // far away: walls and source almost the same distance
-    c.roomWet    = 0.9f * std::pow (b, 1.25f);
+    // 1.0.1: the room stays behind the direct sound. Reflections and tail come in gently (they were up to
+    // level with the direct sound from the middle back in 1.0.0, which washed far sounds out).
+    c.erGain     = erGainMax * std::pow (b, 0.75f);
+    c.erPreMs    = 22.0f - 12.0f * b;                 // far away: the walls arrive sooner after the source (22 -> 10 ms)
+    c.roomWet    = roomWetMax * std::pow (b, 1.6f);
     c.width      = c.wide > 0.0f ? 1.0f - 0.65f * b * (1.0f - c.wide) : 1.0f - 0.65f * b;   // (separate so WIDE off stays bit-exact)
-    c.levelDb    = keepLevel ? (6.3f * std::sqrt (b) - 1.5f * f) : (-5.0f * b + 1.0f * f);   // KEEP LEVEL makes up the lost top/width
-    if (keepLevel && c.wide > 0.0f) c.levelDb -= 1.2f * b * c.wide;                        // ...less to make up when the width stays
-    c.roomLowpassHz = 7500.0f - 4000.0f * b;
+    // KEEP LEVEL makes up the lost top/width. 1.0.1: matched by loudness (LUFS) on drums, vocal and synth instead of
+    // noise RMS (1.0.0's +6.3 dB made far sounds 5-8 LU LOUDER than the dry track).
+    c.levelDb    = keepLevel ? (keepBackDb * std::sqrt (b) - 1.5f * f) : (-5.0f * b + 1.0f * f);
+    // (1.0.0 took 1.2 dB off the make-up with WIDE on; with the smaller 1.0.1 make-up WIDE needs the same, measured in LUFS)
+    c.roomLowpassHz = 6500.0f - 3500.0f * b;          // far rooms are darker
     if (c.wide > 0.0f)
     {
         c.midDb  = -3.0f * b * c.wide;
@@ -126,9 +134,12 @@ public:
         delay.assign ((size_t) delayLen, 0.0f);
         for (auto& h : hpLow)  h.highPass (sr, 120.0);   // 36 dB/oct split: lows stay untouched
         for (auto& h : hpSide) h.highPass (sr, 120.0);
-        for (auto& h : hpMid) h.highPass (sr, 160.0);   // 36 dB/oct: no low end in the room
+        for (auto& h : hpMid) h.highPass (sr, 220.0);   // 36 dB/oct: no low end (or boxy low mids) in the room (1.0.0: 160 Hz)
         for (auto& h : hpErSide) h.highPass (sr, 200.0);
         for (auto& h : hpRoomSide) h.highPass (sr, 200.0);
+        for (auto& h : hpRoomIn) h.highPass (sr, 300.0);   // 24 dB/oct: the tail stays out of the low mids
+        tailPre.assign ((size_t) (2 * juce::jmax (1, (int) std::round (0.014 * sr))), 0.0f);   // tail pre-delay ~14 ms
+        tailPos = 0;
         msMidHp.highPass (sr, 300.0); msMidLp.lowPass (sr, 5000.0); msSideHp.highPass (sr, 250.0);
         reverb.setSampleRate (sr);
         juce::Reverb::Parameters p;
@@ -136,6 +147,8 @@ public:
         reverb.setParameters (p);
         fastCoefA = coef (0.0004); fastCoefR = coef (0.030);
         slowCoefA = coef (0.020);  slowCoefR = coef (0.080);
+        attLpCoef = 1.0f - (float) std::exp (-juce::MathConstants<double>::twoPi * 300.0 / sr);
+        attHp[0].highPass (sr, 150.0, 0.5);
         smoothCoef = 1.0f - std::exp (-(float) subBlock / (float) (0.06 * sr));   // ~60 ms glide per sub-block
         reset();
     }
@@ -146,11 +159,16 @@ public:
         for (auto* a : { &hpMid, &hpLow, &hpSide }) for (auto& h : *a) h.reset();
         for (auto& h : hpErSide) h.reset();
         for (auto& h : hpRoomSide) h.reset();
+        for (auto& h : hpRoomIn) h.reset();
+        std::fill (tailPre.begin(), tailPre.end(), 0.0f);
+        tailPos = 0;
         msMidHp.reset(); msMidLp.reset(); msSideHp.reset();
         std::fill (delay.begin(), delay.end(), 0.0f);
         writePos = 0;
         reverb.reset();
         fastEnv = slowEnv = 0;
+        attLp[0] = attLp[1] = 0;
+        attHp[0].reset();
         curDepth = targetDepth; curPan = targetPan;
         curWide = targetWide;
         cur = cuesFor (curDepth, keepLevel, curWide);
@@ -167,6 +185,10 @@ public:
         keepLevel = keep;
     }
     float currentDepth() const { return curDepth; }
+   #if AUTODEPTH_TEST
+    bool testDirectOnly = false;   // tests: render the direct sound alone (no reflections, no room) to measure the wet share
+    bool testNoMS = false;         // tests: WIDE without the 0.2 mid/side move (what 0.1.1's WIDE did)
+   #endif
     // Sitting still exactly at AS IS, centred: the output is the input (used for a bit-exact learned spot).
     bool settledAsIs() const
     {
@@ -226,8 +248,10 @@ private:
     void processChunk (float* L, float* R, int n)
     {
         const bool stereo = R != nullptr;
-        static constexpr std::array<float, 6> tapK { 1.0f, 1.37f, 1.74f, 2.21f, 2.83f, 3.55f };
-        static constexpr std::array<float, 6> tapG { 0.50f, 0.42f, 0.36f, 0.30f, 0.25f, 0.20f };
+        // 1.0.1: reflections spread over ~35 ms after the first one (they were all squeezed into 3-11 ms at the far
+        // back, which combed the low mids), uneven spacing and mixed polarity so they don't pile up into one note.
+        static constexpr std::array<float, 6> tapMs { 0.0f, 5.9f, 11.3f, 17.8f, 26.1f, 35.2f };
+        static constexpr std::array<float, 6> tapG  { 0.55f, -0.45f, 0.40f, 0.33f, -0.27f, 0.22f };
 
         for (int start = 0; start < n; start += subBlock)
         {
@@ -250,7 +274,11 @@ private:
             const float preSamples = (float) (c.erPreMs * 0.001 * sr);
             prevPre = prevPre < 0 ? preSamples : prevPre;
             const float pre0 = prevPre, pre1 = preSamples;
-            const bool ms = stereo && (g0.mid != 1.0f || g1.mid != 1.0f || g0.side != 1.0f || g1.side != 1.0f);
+            const float spread = (float) (0.001 * sr) * (1.0f + 0.3f * c.back);   // samples per tap ms: a little bigger room further back
+            bool ms = stereo && (g0.mid != 1.0f || g1.mid != 1.0f || g0.side != 1.0f || g1.side != 1.0f);
+           #if AUTODEPTH_TEST
+            if (testNoMS) ms = false;
+           #endif
             if (! ms && msRunning) { msMidHp.reset(); msMidLp.reset(); msSideHp.reset(); }
             msRunning = ms;
 
@@ -274,8 +302,17 @@ private:
                     const float tr = juce::jlimit (0.0f, 4.0f, fastEnv / (slowEnv + 1.0e-6f) - 1.0f);
                     gT = 1.0f / (1.0f + (1.0f - att) * 1.6f * tr);
                 }
-                xl += (gT - 1.0f) * hl;
-                xr += (gT - 1.0f) * hr;
+                // 1.0.1: the attack is softened on a gentler split (12 dB/oct at 150 Hz, Q 0.5, plus 6 dB/oct at 300 Hz).
+                // 1.0.0 used the 36 dB/oct 120 Hz high-pass: its phase turn put the softened part out of step with the
+                // dry sound around 150-300 Hz, so 'softer attack' BOOSTED the low mids on every hit (up to +4.3 dB at
+                // ~200 Hz). Now at most +1.6 dB, and the lows below ~90 Hz stay at least as untouched.
+                {
+                    const float al = attHp[0].process (xl, 0), ar = stereo ? attHp[0].process (xr, 1) : al;
+                    attLp[0] += attLpCoef * (al - attLp[0]);
+                    attLp[1] += attLpCoef * (ar - attLp[1]);
+                    xl += (gT - 1.0f) * (al - attLp[0]);
+                    xr += (gT - 1.0f) * (ar - attLp[1]);
+                }
                 if (sat > 0.0001f)
                 {
                     xl += sat * (std::tanh (1.8f * hl) / 1.8f - hl);
@@ -302,9 +339,9 @@ private:
                 delay[(size_t) writePos] = hp3 (hpMid, mid, 0);
                 float el = 0, er = 0;
                 if (erg > 0.0001f)
-                    for (size_t tp = 0; tp < tapK.size(); ++tp)
+                    for (size_t tp = 0; tp < tapMs.size(); ++tp)
                     {
-                        const float v = tapG[tp] * readDelay (juce::jmin ((float) delayLen - 2.0f, pre * tapK[tp]));
+                        const float v = tapG[tp] * readDelay (juce::jmin ((float) delayLen - 2.0f, pre + spread * tapMs[tp]));
                         if ((tp & 1) == 0) { el += v; er += xc * v; } else { er += v; el += xc * v; }
                     }
                 if (wd > 0.0f)   // WIDE: the reflections' extra spread stays out of the low end
@@ -329,9 +366,17 @@ private:
 
         // the room tail, fed by the reflections (only runs while it's needed)
         const bool wantRoom = prevGains.wet > 0.0f || gWet[0] > 0.0f;
-        if (wantRoom && ! reverbActive) { reverb.reset(); roomLp.reset(); }
+        if (wantRoom && ! reverbActive)
+        {
+            reverb.reset(); roomLp.reset();
+            for (auto& h : hpRoomIn) h.reset();
+            std::fill (tailPre.begin(), tailPre.end(), 0.0f);
+        }
         reverbActive = wantRoom;
 
+       #if AUTODEPTH_TEST
+        if (testDirectOnly) { std::fill (erL.begin(), erL.begin() + n, 0.0f); std::fill (erR.begin(), erR.begin() + n, 0.0f); reverbActive = false; }
+       #endif
         for (int i = 0; i < n; ++i)
         {
             dryL[(size_t) i] += erL[(size_t) i];
@@ -340,8 +385,22 @@ private:
         if (reverbActive)   // the reflections feed the room tail
         {
             juce::Reverb::Parameters p = reverb.getParameters();
-            const float size = 0.42f + 0.3f * cur.back, rw0 = 0.9f - 0.55f * cur.back, rw = rw0 + cur.wide * (1.0f - rw0);   // far sounds: bigger room, narrower tail (WIDE: full width)
-            if (std::abs (p.roomSize - size) > 0.002f || std::abs (p.width - rw) > 0.002f) { p.roomSize = size; p.width = rw; reverb.setParameters (p); }
+            // 1.0.1: a short, dark room (about 0.5-0.8 s, was up to 2 s), fed above ~300 Hz only and ~14 ms after the
+            // reflections, so the tail sits behind the sound instead of filling the low mids.
+            const float size = 0.22f + 0.16f * cur.back, damp = 0.6f + 0.25f * cur.back;
+            const float rw0 = 0.9f - 0.55f * cur.back, rw = rw0 + cur.wide * (1.0f - rw0);   // far sounds: narrower tail (WIDE: full width)
+            if (std::abs (p.roomSize - size) > 0.002f || std::abs (p.width - rw) > 0.002f || std::abs (p.damping - damp) > 0.002f)
+            { p.roomSize = size; p.width = rw; p.damping = damp; reverb.setParameters (p); }
+            const int tpLen = (int) tailPre.size() / 2;
+            for (int i = 0; i < n; ++i)
+            {
+                const float il = hpRoomIn[1].process (hpRoomIn[0].process (erL[(size_t) i], 0), 0);
+                const float ir = hpRoomIn[1].process (hpRoomIn[0].process (erR[(size_t) i], 1), 1);
+                erL[(size_t) i] = tailPre[(size_t) (2 * tailPos)];
+                erR[(size_t) i] = tailPre[(size_t) (2 * tailPos + 1)];
+                tailPre[(size_t) (2 * tailPos)] = il; tailPre[(size_t) (2 * tailPos + 1)] = ir;
+                if (++tailPos >= tpLen) tailPos = 0;
+            }
             reverb.processStereo (erL.data(), erR.data(), n);   // erL/erR now hold the room
             const float rwd = cur.wide;
             for (int i = 0; i < n; ++i)
@@ -384,7 +443,9 @@ private:
     float prevPre = -1.0f;
     Biquad shelf, air, pres, roomLp;
     std::array<Biquad, 3> hpMid, hpLow, hpSide;
-    std::array<Biquad, 2> hpErSide, hpRoomSide;
+    std::array<Biquad, 2> hpErSide, hpRoomSide, hpRoomIn;
+    std::vector<float> tailPre;   // interleaved L/R
+    int tailPos = 0;
     Biquad msMidHp, msMidLp, msSideHp;
     bool msRunning = false;
     static float hp3 (std::array<Biquad, 3>& h, float x, int ch) noexcept { return h[2].process (h[1].process (h[0].process (x, ch), ch), ch); }
@@ -392,6 +453,8 @@ private:
     int delayLen = 1, writePos = 0;
     juce::Reverb reverb;
     bool reverbActive = false;
+    float attLp[2] {}, attLpCoef = 0.04f;
+    std::array<Biquad, 1> attHp;   // the attack split (with attLp: 150 Hz Q 0.5 high-pass, then a one-pole 300 Hz high-pass)
     float fastEnv = 0, slowEnv = 0, fastCoefA = 0, fastCoefR = 0, slowCoefA = 0, slowCoefR = 0, smoothCoef = 0.1f;
 };
 } // namespace adp

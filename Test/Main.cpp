@@ -1,5 +1,5 @@
 // AutoDepth offline tests (not shipped).
-//   AutoDepthTest <outdir> [only]   every test (or one group: identity cues impulse low clicks mono wide ms learn cpu alloc link state ui demo)
+//   AutoDepthTest <outdir> [only]   every test (or one group: identity cues impulse low clicks mono wide ms learn cpu alloc link state ui demo; far = 1.0.0 vs now renders)
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_dsp/juce_dsp.h>
@@ -7,6 +7,7 @@
 #include "../Source/PluginEditor.h"
 #include "DepthEngine_v010.h"
 #include "DepthEngine_v011.h"
+#include "DepthEngine_v100.h"
 #include <atomic>
 #include <cstdio>
 #include <new>
@@ -168,8 +169,9 @@ static void cueTests()
     check (falling (widthDb, 1), "the image narrows every step behind AS IS");
     check (falling (level, 0), "it gets quieter as it moves back (KEEP LEVEL off)");
     check (hf[4] - hf[1] < -8.0, "far back: air down " + f1 (hf[1] - hf[4]) + " dB (> 8)");
-    double spread = 0; for (auto v : levelKeep) spread = juce::jmax (spread, std::abs (v - levelKeep[1]));
-    check (spread < 2.0, "KEEP LEVEL: level stays within " + f2 (spread) + " dB of AS IS everywhere (< 2)");
+    // 1.0.1: KEEP LEVEL is matched by loudness on real-ish sounds (far group, LUFS). Fully decorrelated hiss is the
+    // worst case (all side, all top) and still drops at the back; it only has to be well above KEEP LEVEL off.
+    check (levelKeep[4] > level[4] + 3.0, "KEEP LEVEL: far back " + f2 (levelKeep[4] - level[4]) + " dB louder than with KEEP LEVEL off (> 3; loudness match is checked in the far group)");
 }
 
 // ── 3. impulse: direct vs room, reflection timing ───────────────────────────
@@ -430,18 +432,18 @@ static void wideTests()
         float worst = 0;
         for (bool keep : { false, true })
         {
-            for (float d : { 0.0f, 10.0f, 25.0f, 40.0f, 60.0f, 80.0f, 100.0f })
+            for (float d : { 0.0f, 10.0f, 20.0f, 25.0f })   // 1.0.1 changed behind AS IS on purpose (see the far group)
             {
                 const std::vector<float> dp { d };
                 auto a = engineRender<adp::Engine> (in, dp, keep), b = engineRender<adp010::Engine> (in, dp, keep);
                 for (int c = 0; c < 2; ++c) for (int i = 0; i < a.getNumSamples(); ++i) worst = juce::jmax (worst, std::abs (a.getSample (c, i) - b.getSample (c, i)));
             }
             std::vector<float> sweep;
-            for (int i = 0; i < 300; ++i) sweep.push_back ((float) (50.0 + 50.0 * std::sin (i * 0.07)));
+            for (int i = 0; i < 300; ++i) sweep.push_back ((float) (12.5 + 12.5 * std::sin (i * 0.07)));
             auto a = engineRender<adp::Engine> (in, sweep, keep), b = engineRender<adp010::Engine> (in, sweep, keep);
             for (int c = 0; c < 2; ++c) for (int i = 0; i < a.getNumSamples(); ++i) worst = juce::jmax (worst, std::abs (a.getSample (c, i) - b.getSample (c, i)));
         }
-        check (worst == 0.0f, "WIDE off = AutoDepth 0.1.0 bit for bit at 7 depths + a moving sweep, KEEP LEVEL off/on (max diff " + juce::String (worst, 10) + ")");
+        check (worst == 0.0f, "WIDE off, AS IS and in front = AutoDepth 0.1.0 bit for bit at 4 depths + a moving sweep, KEEP LEVEL off/on (max diff " + juce::String (worst, 10) + ")");
     }
     // 2. width at the back: a partly wide source (side 6 dB under mid)
     Buf src (2, (int) (4.0 * SR));
@@ -518,7 +520,7 @@ static void wideTests()
             if (d == 25.0f) lv0 = l;
             lo = juce::jmin (lo, l - lv0); hi = juce::jmax (hi, l - lv0);
         }
-        check (juce::jmax (std::abs (lo), std::abs (hi)) < 2.0, "KEEP LEVEL + WIDE: level stays within " + f2 (juce::jmax (std::abs (lo), std::abs (hi))) + " dB of AS IS (< 2)");
+        check (hi < 1.0, "KEEP LEVEL + WIDE on hiss: never louder than AS IS (+" + f2 (hi) + " dB, lowest " + f2 (lo) + "; loudness match on music is in the far group)");
     }
     // 7. switching WIDE while a tone plays doesn't click
     {
@@ -575,6 +577,17 @@ static Buf renderWide (const Buf& in, const std::vector<float>& depthPerBlock, b
     }
     return out;
 }
+// 1.0.1 changed the sound behind AS IS for everything, so the M/S move (0.2) is measured against the same engine
+// with only the M/S stage switched off (= 0.1.1's WIDE on today's engine).
+static Buf renderNoMS (const Buf& in, const std::vector<float>& depthPerBlock)
+{
+    adp::Engine e; e.setTarget (depthPerBlock[0], 0.0f, false, true); e.prepare (SR, BS);
+    e.testNoMS = true;
+    Buf out = in;
+    for (int s = 0; s < out.getNumSamples(); s += BS)
+        e.process (out.getWritePointer (0, s), out.getWritePointer (1, s), juce::jmin (BS, out.getNumSamples() - s));
+    return out;
+}
 static double bandDb (const std::vector<float>& v, double lo, double hi) { return db (bandEnergy (v.data(), (int) v.size(), lo, hi)); }
 
 static void msTests()
@@ -599,7 +612,7 @@ static void msTests()
         }
     }
     const std::vector<float> d100 { 100.0f };
-    auto now = renderWide<adp::Engine> (src, d100, true), was = renderWide<adp011::Engine> (src, d100, true);
+    auto now = renderWide<adp::Engine> (src, d100, true), was = renderNoMS (src, d100);
     auto mN = mono (now), mW = mono (was), sN = mono (now, true), sW = mono (was, true);
     const double midDip = bandDb (mN, 700.0, 2500.0) - bandDb (mW, 700.0, 2500.0);
     const double sideAll = bandDb (sN, 500.0, 12000.0) - bandDb (sW, 500.0, 12000.0);
@@ -608,7 +621,7 @@ static void msTests()
     {
         auto sOnly = src;
         for (int i = 0; i < n; ++i) { const float sd = 0.5f * (src.getSample (0, i) - src.getSample (1, i)); sOnly.setSample (0, i, sd); sOnly.setSample (1, i, -sd); }
-        auto a = renderWide<adp::Engine> (sOnly, d100, true), b = renderWide<adp011::Engine> (sOnly, d100, true);
+        auto a = renderWide<adp::Engine> (sOnly, d100, true), b = renderNoMS (sOnly, d100);
         auto sa = mono (a, true), sb = mono (b, true);
         sideUp = bandDb (sa, 500.0, 12000.0) - bandDb (sb, 500.0, 12000.0);
         sideUpLow = bandDb (sa, 400.0, 500.0) - bandDb (sb, 400.0, 500.0);
@@ -616,12 +629,12 @@ static void msTests()
     const double midLow = bandDb (mN, 40.0, 180.0) - bandDb (mW, 40.0, 180.0);
     const double sideLow = bandDb (sN, 20.0, 200.0) - bandDb (sW, 20.0, 200.0);
     const double sideSub = bandDb (sN, 20.0, 120.0) - bandDb (mN, 20.0, 120.0);
-    check (midDip < -2.4 && midDip > -3.2, "WIDE on, depth 100: mid 700 Hz-2.5 kHz " + f2 (midDip) + " dB vs 0.1.1 (about -3)");
-    check (sideUp > 2.7 && sideUp < 3.2 && sideUpLow > 2.0, "WIDE on, depth 100: sides above 500 Hz " + f2 (sideUp) + " dB vs 0.1.1 (about +3; 400-500 Hz " + f2 (sideUpLow) + ")");
-    check (sideAll > 1.0, "WIDE on, depth 100, whole mix: sides " + f2 (sideAll) + " dB vs 0.1.1 (the room's side isn't lifted)");
-    check (std::abs (midLow) < 0.3, "WIDE on, depth 100: mid below 180 Hz " + f2 (midLow) + " dB vs 0.1.1 (unchanged)");
-    check (std::abs (sideLow) < 1.0 && sideSub < -50.0, "WIDE on, depth 100: side below 200 Hz " + f2 (sideLow) + " dB vs 0.1.1 (untouched), below 120 Hz " + f1 (sideSub) + " dB under the mid");
-    // every third-octave of the mono fold-down: within 3 dB of 0.1.1, nothing cancels
+    check (midDip < -2.4 && midDip > -3.2, "WIDE on, depth 100: mid 700 Hz-2.5 kHz " + f2 (midDip) + " dB vs WIDE without M/S (about -3)");
+    check (sideUp > 2.7 && sideUp < 3.2 && sideUpLow > 2.0, "WIDE on, depth 100: sides above 500 Hz " + f2 (sideUp) + " dB vs WIDE without M/S (about +3; 400-500 Hz " + f2 (sideUpLow) + ")");
+    check (sideAll > 1.0, "WIDE on, depth 100, whole mix: sides " + f2 (sideAll) + " dB vs WIDE without M/S (the room's side isn't lifted)");
+    check (std::abs (midLow) < 0.3, "WIDE on, depth 100: mid below 180 Hz " + f2 (midLow) + " dB vs WIDE without M/S (unchanged)");
+    check (std::abs (sideLow) < 1.0 && sideSub < -50.0, "WIDE on, depth 100: side below 200 Hz " + f2 (sideLow) + " dB vs WIDE without M/S (untouched), below 120 Hz " + f1 (sideSub) + " dB under the mid");
+    // every third-octave of the mono fold-down: within 3 dB of WIDE without M/S, nothing cancels
     double worst = 0; double worstF = 0;
     for (double f = 250.0; f < 16000.0; f *= 1.26)
     {
@@ -632,7 +645,7 @@ static void msTests()
     // depth 62 (half way back): half the move
     {
         const std::vector<float> d62 { 62.5f };
-        auto a = renderWide<adp::Engine> (src, d62, true), b = renderWide<adp011::Engine> (src, d62, true);
+        auto a = renderWide<adp::Engine> (src, d62, true), b = renderNoMS (src, d62);
         auto ma = mono (a), mb = mono (b);
         const double dip = bandDb (ma, 700.0, 2500.0) - bandDb (mb, 700.0, 2500.0);
         check (dip < -1.1 && dip > -1.9, "WIDE on, half way back: mid dip " + f2 (dip) + " dB (scales with distance)");
@@ -648,10 +661,10 @@ static void msTests()
     // a mono source: the side lift has nothing to lift
     {
         auto m = noise (4.0, false, 73);
-        auto a = renderWide<adp::Engine> (m, d100, true), b = renderWide<adp011::Engine> (m, d100, true);
+        auto a = renderWide<adp::Engine> (m, d100, true), b = renderNoMS (m, d100);
         auto sa = mono (a, true), sb = mono (b, true);
         const double extra = bandDb (sa, 300.0, 12000.0) - bandDb (sb, 300.0, 12000.0);
-        check (extra < 0.5, "mono source, WIDE on, depth 100: side " + f2 (extra) + " dB vs 0.1.1 (no fake width added)");
+        check (extra < 0.5, "mono source, WIDE on, depth 100: side " + f2 (extra) + " dB vs WIDE without M/S (no fake width added)");
     }
     // WIDE off: 0.1.1 bit for bit (still depths and a sweep)
     {
@@ -659,13 +672,14 @@ static void msTests()
         float md = 0;
         std::vector<float> sweep;
         for (int i = 0; i < 300; ++i) sweep.push_back ((float) (50.0 + 50.0 * std::sin (i * 0.07)));
-        for (auto dp : { std::vector<float> { 0.0f }, std::vector<float> { 60.0f }, std::vector<float> { 100.0f }, sweep })
+        for (auto& v : sweep) v = 12.5f + (v - 50.0f) * 0.25f;   // 1.0.1 changed behind AS IS on purpose: the front half must still match
+        for (auto dp : { std::vector<float> { 0.0f }, std::vector<float> { 10.0f }, std::vector<float> { 25.0f }, sweep })
             for (bool keep : { false, true })
             {
                 auto a = renderWide<adp::Engine> (in, dp, false, keep), b = renderWide<adp011::Engine> (in, dp, false, keep);
                 for (int c = 0; c < 2; ++c) for (int i = 0; i < a.getNumSamples(); ++i) md = juce::jmax (md, std::abs (a.getSample (c, i) - b.getSample (c, i)));
             }
-        check (md == 0.0f, "WIDE off: AutoDepth 0.1.1 bit for bit (3 depths + a sweep, KEEP LEVEL off/on, max diff " + juce::String (md, 10) + ")");
+        check (md == 0.0f, "WIDE off, AS IS and in front: AutoDepth 0.1.1 bit for bit (3 depths + a sweep, KEEP LEVEL off/on, max diff " + juce::String (md, 10) + ")");
     }
     // automating depth + switching WIDE on a tone: no clicks
     {
@@ -1377,6 +1391,306 @@ static void reel()
     std::printf ("   wrote %d frames + mix.wav/dry.wav to %s\n", frame, dir.getFullPathName().toRawUTF8());
 }
 
+// ── 14. far positions (1.0.1): before (1.0.0 engine) / after, per depth line ────────────────────────
+//   AutoDepthTest <outdir> far    measures + writes far/<sound>/<depth> before|after.wav
+// Per position: direct-to-reverb (impulse), early / late room, room low-mids, RT60 (Schroeder T20),
+// LUFS (BS.1770 integrated) per sound, air (8-16 kHz vs 250-1k) change from the dry sound.
+static double lufs (const Buf& b)
+{
+    // K-weighting at 48 kHz (BS.1770-4 coefficients)
+    const double s1b[3] = { 1.53512485958697, -2.69169618940638, 1.19839281085285 }, s1a[2] = { -1.69065929318241, 0.73248077421585 };
+    const double s2b[3] = { 1.0, -2.0, 1.0 }, s2a[2] = { -1.99004745483398, 0.99007225036621 };
+    const int n = b.getNumSamples();
+    std::vector<double> pw ((size_t) n, 0.0);
+    for (int c = 0; c < b.getNumChannels(); ++c)
+    {
+        double x1 = 0, x2 = 0, y1 = 0, y2 = 0, u1 = 0, u2 = 0, v1 = 0, v2 = 0;
+        for (int i = 0; i < n; ++i)
+        {
+            const double x = b.getSample (c, i);
+            const double y = s1b[0] * x + s1b[1] * x1 + s1b[2] * x2 - s1a[0] * y1 - s1a[1] * y2;
+            x2 = x1; x1 = x; y2 = y1; y1 = y;
+            const double v = s2b[0] * y + s2b[1] * u1 + s2b[2] * u2 - s2a[0] * v1 - s2a[1] * v2;
+            u2 = u1; u1 = y; v2 = v1; v1 = v;
+            pw[(size_t) i] += v * v;
+        }
+    }
+    const int blk = (int) (0.4 * SR), hop = blk / 4;
+    std::vector<double> z;
+    for (int s = 0; s + blk <= n; s += hop)
+    {
+        double e = 0; for (int i = s; i < s + blk; ++i) e += pw[(size_t) i];
+        z.push_back (e / blk);
+    }
+    auto L = [] (double e) { return -0.691 + 10.0 * std::log10 (e + 1e-20); };
+    double sum = 0; int cnt = 0;
+    for (auto e : z) if (L (e) > -70.0) { sum += e; ++cnt; }
+    if (cnt == 0) return -100.0;
+    const double rel = L (sum / cnt) - 10.0;
+    sum = 0; cnt = 0;
+    for (auto e : z) if (L (e) > -70.0 && L (e) > rel) { sum += e; ++cnt; }
+    return cnt == 0 ? -100.0 : L (sum / cnt);
+}
+
+static Buf farDrums (double secs)
+{
+    const int n = (int) (secs * SR); Buf b (2, n); b.clear();
+    std::mt19937 rng (11); std::normal_distribution<float> nd (0.0f, 1.0f);
+    const double beat = 60.0 / 124.0;
+    double kph = 0; Biquad sbp, hhp[2];
+    sbp.peak (SR, 1800.0, 0.7, 6.0); hhp[0].highPass (SR, 7000.0); hhp[1].highPass (SR, 7000.0);
+    for (int i = 0; i < n; ++i)
+    {
+        const double t = i / SR, tb = std::fmod (t, beat), t8 = std::fmod (t, beat * 0.5);
+        const int beatNo = (int) (t / beat);
+        // kick every beat
+        const double kf = 48.0 + 110.0 * std::exp (-tb / 0.03);
+        kph += kf / SR; kph -= std::floor (kph);
+        float k = (float) (std::sin (kph * juce::MathConstants<double>::twoPi) * std::exp (-tb / 0.22)) * 0.55f;
+        k += (float) (tb < 0.002 ? 0.3 * nd (rng) : 0.0);
+        // snare / clap on 2 and 4
+        float sn = 0;
+        if (beatNo % 2 == 1)
+        {
+            const float body = (float) (std::sin (tb * 190.0 * juce::MathConstants<double>::twoPi) * std::exp (-tb / 0.05)) * 0.25f;
+            sn = body + sbp.process (nd (rng) * (float) std::exp (-tb / 0.07) * 0.22f, 0);
+        }
+        // offbeat open-ish hat + 16th closed ticks
+        const float off = (beatNo >= 0 && t8 > 0 && (int) (t / (beat * 0.5)) % 2 == 1) ? (float) std::exp (-t8 / 0.06) : 0.0f;
+        const double t16 = std::fmod (t, beat * 0.25);
+        const float tick = (float) std::exp (-t16 / 0.012) * 0.45f;
+        const float hl = hhp[1].process (hhp[0].process (nd (rng) * (0.22f * off + 0.12f * tick), 0), 0);
+        const float hr = hhp[1].process (hhp[0].process (nd (rng) * (0.22f * off + 0.12f * tick), 1), 1);
+        b.setSample (0, i, k + sn + 0.9f * hl + 0.1f * hr);
+        b.setSample (1, i, k + sn + 0.1f * hl + 0.9f * hr);
+    }
+    return b;
+}
+static Buf farVocal (double secs)
+{
+    // a sung-ish line: saw + breath through three formants, vibrato, phrases with gaps (mono)
+    const int n = (int) (secs * SR); Buf b (2, n);
+    std::mt19937 rng (5); std::normal_distribution<float> nd (0.0f, 1.0f);
+    const int mel[] = { 69, 72, 74, 72, 76, 74, 72, 69, -1, -1, 67, 69, 72, 74, 72, -1 };
+    const double step = 60.0 / 124.0;
+    Biquad f1, f2, f3, f1b, f2b; double ph = 0; float lastHz = 440;
+    for (int i = 0; i < n; ++i)
+    {
+        const double t = i / SR; const int s = (int) (t / step) % 16; const double in = std::fmod (t, step) / step;
+        const int m = mel[s];
+        if (i % 32 == 0)
+        {
+            const int vowel = s % 3;   // a / e / o
+            const double F1[3] = { 750, 500, 450 }, F2[3] = { 1200, 1800, 850 };
+            f1.peak (SR, F1[vowel], 4.0, 18.0); f1b.peak (SR, F1[vowel], 4.0, 6.0);
+            f2.peak (SR, F2[vowel], 5.0, 14.0); f2b.peak (SR, 2900.0, 4.0, 10.0);
+            f3.lowPass (SR, 5500.0);
+        }
+        float x = 0;
+        if (m > 0)
+        {
+            const double hz = 440.0 * std::pow (2.0, (m - 69) / 12.0) * (1.0 + 0.007 * std::sin (t * juce::MathConstants<double>::twoPi * 5.3));
+            lastHz = (float) hz;
+            ph += hz / SR; ph -= std::floor (ph);
+            const float env = (float) (juce::jmin (1.0, in * 12.0) * (in < 0.9 ? 1.0 : (1.0 - in) / 0.1));
+            x = env * ((float) (2.0 * ph - 1.0) * 0.6f + 0.05f * nd (rng));
+        }
+        juce::ignoreUnused (lastHz);
+        float y = f3.process (f2b.process (f2.process (f1b.process (f1.process (x, 0), 0), 0), 0), 0) * 0.05f;
+        b.setSample (0, i, y); b.setSample (1, i, y);
+    }
+    return b;
+}
+static Buf farStab (double secs)
+{
+    // house stab: short detuned saw chords, low-passed, on the offbeats, slightly wide
+    const int n = (int) (secs * SR); Buf b (2, n);
+    const double beat = 60.0 / 124.0;
+    const int chords[2][4] = { { 57, 60, 64, 67 }, { 53, 57, 60, 64 } };
+    double ph[8] {}; Biquad lp[2];
+    for (int i = 0; i < n; ++i)
+    {
+        const double t = i / SR, tb = std::fmod (t + beat * 0.5, beat);
+        const int ci = ((int) (t / (4 * beat))) % 2;
+        if (i % 32 == 0) { const double fc = 900.0 + 5000.0 * std::exp (-tb / 0.06); lp[0].lowPass (SR, fc, 1.2); lp[1].lowPass (SR, fc, 1.2); }
+        const float env = (float) (tb < 0.18 ? juce::jmin (1.0, tb / 0.002) : std::exp (-(tb - 0.18) / 0.015));
+        float l = 0, r = 0;
+        for (int v = 0; v < 4; ++v)
+        {
+            const double hz = 440.0 * std::pow (2.0, (chords[ci][v] - 69) / 12.0);
+            ph[v] += hz * 1.004 / SR; ph[v] -= std::floor (ph[v]);
+            ph[4 + v] += hz * 0.996 / SR; ph[4 + v] -= std::floor (ph[4 + v]);
+            l += (float) (2.0 * ph[v] - 1.0); r += (float) (2.0 * ph[4 + v] - 1.0);
+        }
+        b.setSample (0, i, lp[0].process (0.06f * env * l, 0));
+        b.setSample (1, i, lp[1].process (0.06f * env * r, 1));
+    }
+    return b;
+}
+
+template <typename E>
+static Buf renderFar (const Buf& in, float depth, bool keep, bool directOnly = false)
+{
+    E e; e.setTarget (depth, 0.0f, keep, false); e.prepare (SR, BS);
+    e.testDirectOnly = directOnly;
+    Buf out = in;
+    for (int s = 0; s < out.getNumSamples(); s += BS)
+        e.process (out.getWritePointer (0, s), out.getWritePointer (1, s), juce::jmin (BS, out.getNumSamples() - s));
+    return out;
+}
+struct FarIR { double drr = 0, early = 0, late = 0, lowMid = 0, rt60 = 0, colour = 0; };
+template <typename E>
+static FarIR farImpulse (float depth, bool keep)
+{
+    const int at = (int) (0.5 * SR);
+    Buf b (2, at + (int) (2.5 * SR)); b.clear();
+    b.setSample (0, at, 0.5f); b.setSample (1, at, 0.5f);
+    auto o = renderWide<E> (b, { depth }, false, keep);
+    const auto m = mono (o);
+    const int d1 = at + (int) (0.0015 * SR), e1 = at + (int) (0.05 * SR), end = (int) m.size();
+    double direct = 0, early = 0, late = 0;
+    for (int i = at; i < d1; ++i) direct += (double) m[(size_t) i] * m[(size_t) i];
+    for (int i = d1; i < e1; ++i) early += (double) m[(size_t) i] * m[(size_t) i];
+    for (int i = e1; i < end; ++i) late += (double) m[(size_t) i] * m[(size_t) i];
+    FarIR r;
+    r.drr = db (direct / (early + late + 1e-30));
+    r.early = db (early / direct); r.late = db (late / direct);
+    // room in the low mids (150-500 Hz) vs the direct sound in the same band
+    std::vector<float> dir ((size_t) end, 0.0f), room ((size_t) end, 0.0f);
+    for (int i = at; i < d1; ++i) dir[(size_t) i] = m[(size_t) i];
+    for (int i = d1; i < end; ++i) room[(size_t) i] = m[(size_t) i];
+    const double dl = bandEnergy (dir.data(), end, 150, 500, 0.0), rl = bandEnergy (room.data(), end, 150, 500, 0.0);
+    r.lowMid = db (rl / (dl + 1e-30));
+    // RT60 from the Schroeder curve of the room part (T20: -5 to -25 dB, x3)
+    std::vector<double> sch ((size_t) end + 1, 0.0);
+    for (int i = end - 1; i >= d1; --i) sch[(size_t) i] = sch[(size_t) i + 1] + (double) m[(size_t) i] * m[(size_t) i];
+    const double tot = sch[(size_t) d1];
+    int i5 = -1, i25 = -1;
+    for (int i = d1; i < end && tot > 0; ++i)
+    {
+        const double lv = db (sch[(size_t) i] / tot);
+        if (i5 < 0 && lv <= -5.0) i5 = i;
+        if (i25 < 0 && lv <= -25.0) { i25 = i; break; }
+    }
+    r.rt60 = (i5 > 0 && i25 > 0) ? 3.0 * (i25 - i5) / SR : 0.0;
+    // colour: the biggest boost the direct + reflections (first 80 ms) put on the direct sound alone, 200 Hz-5 kHz
+    // (1/6-octave smoothed). A big number = the reflections comb into a note (boxy / phasey).
+    {
+        auto od = renderFar<E> (b, depth, keep, true);
+        const auto md = mono (od);
+        constexpr int order = 14, N = 1 << order;
+        juce::dsp::FFT fft (order);
+        std::vector<float> A ((size_t) N * 2, 0.0f), B ((size_t) N * 2, 0.0f);
+        const int len = (int) (0.08 * SR);
+        for (int i = 0; i < len; ++i) { A[(size_t) i] = m[(size_t) (at + i)]; B[(size_t) i] = md[(size_t) (at + i)]; }
+        fft.performFrequencyOnlyForwardTransform (A.data()); fft.performFrequencyOnlyForwardTransform (B.data());
+        double worst = -99;
+        for (double fc = 200; fc <= 5000; fc *= std::pow (2.0, 1.0 / 24.0))
+        {
+            const int k0 = (int) (fc * std::pow (2.0, -1.0 / 12.0) * N / SR), k1 = (int) (fc * std::pow (2.0, 1.0 / 12.0) * N / SR);
+            double ea = 0, eb = 0;
+            for (int k = k0; k <= k1; ++k) { ea += (double) A[(size_t) k] * A[(size_t) k]; eb += (double) B[(size_t) k] * B[(size_t) k]; }
+            worst = juce::jmax (worst, db (ea / (eb + 1e-30)));
+        }
+        r.colour = worst;
+    }
+    return r;
+}
+
+static void farTests()
+{
+    std::printf ("\n== Far positions: 1.0.0 (before) vs 1.0.1 (after) ==\n");
+    const float depths[] = { 0.0f, 25.0f, 37.5f, 50.0f, 62.5f, 75.0f, 87.5f, 100.0f };
+    const double secs = 8.0;
+    struct Snd { const char* name; Buf dry; };
+    std::vector<Snd> sounds;
+    sounds.push_back ({ "drums", farDrums (secs) });
+    sounds.push_back ({ "vocal", farVocal (secs) });
+    sounds.push_back ({ "stab",  farStab (secs) });
+    auto dir = outDir.getChildFile ("far"); dir.createDirectory();
+    for (auto& s : sounds) { auto sd = dir.getChildFile (s.name); sd.createDirectory(); writeWav (sd.getChildFile ("00 dry (no plugin).wav"), s.dry); }
+
+    auto air = [] (const Buf& b) { const auto m = mono (b); return db (bandEnergy (m.data(), (int) m.size(), 8000, 16000) / bandEnergy (m.data(), (int) m.size(), 250, 1000)); };
+    std::vector<double> dryAir, dryL;
+    for (auto& s : sounds) { dryAir.push_back (air (s.dry)); dryL.push_back (lufs (s.dry)); }
+    std::printf ("   dry LUFS: drums %.1f  vocal %.1f  stab %.1f\n", dryL[0], dryL[1], dryL[2]);
+
+    std::printf ("\n   impulse, BEFORE | AFTER. D/R = direct vs all room; early = reflections (<50 ms) and late = tail, vs direct;\n");
+    std::printf ("   lowmid = room vs direct 150-500 Hz; RT60 (s); colour = biggest boost the reflections put on the sound 200 Hz-5 kHz\n");
+    std::printf ("   depth |  D/R  early   late lowmid  RT60 colour |  D/R  early   late lowmid  RT60 colour\n");
+    std::vector<FarIR> irB, irA;
+    for (float d : depths)
+    {
+        irB.push_back (farImpulse<adp100::Engine> (d, false)); irA.push_back (farImpulse<adp::Engine> (d, false));
+        const auto& a = irB.back(); const auto& b = irA.back();
+        auto cl = [] (double v) { return juce::jlimit (-99.0, 99.0, v); };
+        std::printf ("   %5.1f | %5.1f %6.1f %6.1f %6.1f %5.2f %+6.1f | %5.1f %6.1f %6.1f %6.1f %5.2f %+6.1f\n", d,
+                     cl (a.drr), cl (a.early), cl (a.late), cl (a.lowMid), a.rt60, cl (a.colour), cl (b.drr), cl (b.early), cl (b.late), cl (b.lowMid), b.rt60, cl (b.colour));
+    }
+
+    std::printf ("\n   per sound (KEEP LEVEL off; KEEP LEVEL on in brackets):  BEFORE | AFTER\n");
+    std::printf ("   LUFS = change from dry. D/R = direct vs everything added (loudness-weighted). mud = room vs direct, 150-500 Hz. air = 8-16k change from dry.\n");
+    bool frontSame = true;
+    std::vector<std::vector<double>> lufsA (sounds.size()), lufsAK (sounds.size()), drA (sounds.size());
+    for (size_t si = 0; si < sounds.size(); ++si)
+    {
+        std::printf ("   %s\n", sounds[si].name);
+        auto sd = dir.getChildFile (sounds[si].name);
+        for (float d : depths)
+        {
+            const auto& x = sounds[si].dry;
+            auto ob = renderFar<adp100::Engine> (x, d, false), oa = renderFar<adp::Engine> (x, d, false);
+            auto obk = renderFar<adp100::Engine> (x, d, true), oak = renderFar<adp::Engine> (x, d, true);
+            auto db0 = renderFar<adp100::Engine> (x, d, false, true), da0 = renderFar<adp::Engine> (x, d, false, true);
+            auto wetOf = [] (const Buf& o, const Buf& dOnly) { Buf w = o; for (int c = 0; c < 2; ++c) w.addFrom (c, 0, dOnly, c, 0, w.getNumSamples(), -1.0f); return w; };
+            auto wb = wetOf (ob, db0), wa = wetOf (oa, da0);
+            auto drOf = [] (const Buf& dOnly, const Buf& w) { const double lw = lufs (w); return lw < -90.0 ? 99.0 : lufs (dOnly) - lw; };
+            auto mudOf = [] (const Buf& dOnly, const Buf& w) { const auto a = mono (dOnly), b2 = mono (w); return db (bandEnergy (b2.data(), (int) b2.size(), 150, 500) / bandEnergy (a.data(), (int) a.size(), 150, 500)); };
+            const double lb = lufs (ob) - dryL[si], la = lufs (oa) - dryL[si], lbk = lufs (obk) - dryL[si], lak = lufs (oak) - dryL[si];
+            const double drb = drOf (db0, wb), dra = drOf (da0, wa);
+            lufsA[si].push_back (la); lufsAK[si].push_back (lak); drA[si].push_back (dra);
+            std::printf ("     %5.1f  LUFS %+5.1f (%+5.1f) | %+5.1f (%+5.1f)   D/R %5.1f | %5.1f   mud %6.1f | %6.1f   air %+6.1f | %+6.1f\n", d, lb, lbk, la, lak,
+                         juce::jmin (99.0, drb), juce::jmin (99.0, dra), d > 25.0f ? mudOf (db0, wb) : -99.0, d > 25.0f ? mudOf (da0, wa) : -99.0, air (ob) - dryAir[si], air (oa) - dryAir[si]);
+            if (d <= 25.0f)
+            {
+                float md = 0;
+                for (int c = 0; c < 2; ++c) for (int i = 0; i < ob.getNumSamples(); ++i) md = juce::jmax (md, std::abs (ob.getSample (c, i) - oa.getSample (c, i)));
+                frontSame &= md < 1.0e-6f;
+            }
+            const juce::String dn = d == std::floor (d) ? juce::String ((int) d) : juce::String (d, 1);
+            writeWav (sd.getChildFile ("depth " + dn.paddedLeft ('0', 3) + " - 1.0.0 before.wav"), ob);
+            writeWav (sd.getChildFile ("depth " + dn.paddedLeft ('0', 3) + " - 1.0.1 after.wav"), oa);
+        }
+    }
+    check (frontSame, "front half (depth 0-25) is bit-identical to 1.0.0");
+    bool drrFalls = true; for (size_t i = 2; i < irA.size(); ++i) drrFalls &= irA[i].drr < irA[i - 1].drr;
+    check (drrFalls, "1.0.1: direct-to-reverb still falls every step behind AS IS");
+    check (irA.back().drr > -3.0, "1.0.1: far back keeps the direct sound near dominant (D/R " + f1 (irA.back().drr) + " dB > -3)");
+    check (irA[3].drr > 3.0, "1.0.1: depth 50 is clearly direct (D/R " + f1 (irA[3].drr) + " dB > +3)");
+    check (irA.back().lowMid < irB.back().lowMid - 3.0, "1.0.1: far back has less room in the low mids on a click (" + f1 (irA.back().lowMid) + " vs " + f1 (irB.back().lowMid) + " dB)");
+    check (irA.back().rt60 < 0.6 * irB.back().rt60, "1.0.1: far back room is much shorter (RT60 " + f2 (irA.back().rt60) + " vs " + f2 (irB.back().rt60) + " s)");
+    bool lfall = true; for (auto& v : lufsA) for (size_t i = 2; i < v.size(); ++i) lfall &= v[i] < v[i - 1] + 0.05;
+    check (lfall, "1.0.1: every sound gets quieter every step back (KEEP LEVEL off)");
+    double keepSpread = 0; for (auto& v : lufsAK) for (size_t i = 1; i < v.size(); ++i) keepSpread = juce::jmax (keepSpread, std::abs (v[i]));
+    check (keepSpread < 2.0, "1.0.1: KEEP LEVEL holds the loudness within " + f1 (keepSpread) + " LU of dry behind AS IS (< 2)");
+    {
+        double worst = 0;
+        for (auto& snd : sounds)
+            for (float d : { 50.0f, 75.0f, 100.0f })
+            {
+                Buf o = snd.dry;
+                adp::Engine e; e.setTarget (d, 0.0f, true, true); e.prepare (SR, BS);
+                for (int s2 = 0; s2 < o.getNumSamples(); s2 += BS) e.process (o.getWritePointer (0, s2), o.getWritePointer (1, s2), juce::jmin (BS, o.getNumSamples() - s2));
+                const double dl = lufs (o) - lufs (snd.dry);
+                std::printf ("   KEEP+WIDE %s depth %.0f: %+.1f LU\n", snd.name, d, dl);
+                worst = juce::jmax (worst, std::abs (dl));
+            }
+        check (worst < 2.0, "1.0.1: KEEP LEVEL + WIDE holds the loudness within " + f1 (worst) + " LU of dry (< 2)");
+    }
+    bool drOk = true; for (auto& v : drA) drOk &= v.back() > 0.0 && v[3] > 6.0;
+    check (drOk, "1.0.1: on every sound the direct stays louder than the room, even at the far back");
+}
+
 int main (int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI init;
@@ -1400,6 +1714,7 @@ int main (int argc, char** argv)
     if (want ("cpu"))      cpuTests();
     if (want ("demo"))     demo();
     if (only == "reel")    reel();
+    if (only == "far")     farTests();
     std::printf ("\n%s: %d failure(s)\n", failures == 0 ? "ALL TESTS PASSED" : "FAILURES", failures);
     return failures == 0 ? 0 : 1;
 }
